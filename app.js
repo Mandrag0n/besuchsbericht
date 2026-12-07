@@ -1,0 +1,1556 @@
+/* Besuchsbericht-PWA v2 (Dezember 2026)
+ *
+ * Sprachdialog nach dem Kundentermin. Alles läuft über die Mistral-API:
+ *   Spracherkennung  POST <API-Adresse>/audio/transcriptions  (Voxtral)
+ *   Dialog           POST <API-Adresse>/chat/completions      (Mistral Small)
+ *   Vorlesen         Sprachsynthese des Geräts
+ *
+ * API-Schlüssel, Einstellungen und der laufende Bericht bleiben im Browser des Geräts
+ * (localStorage und IndexedDB). Aufnahmen werden gelöscht, sobald sie umgeschrieben sind.
+ */
+'use strict';
+
+const APP_VERSION = '2.0.0';
+const $ = (id) => document.getElementById(id);
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/* ================= Einstellungen ================= */
+
+const DEFAULTS = Object.freeze({
+  apiKey: '',
+  baseUrl: 'https://api.mistral.ai/v1',
+  sttModel: 'voxtral-mini-transcribe-3',
+  chatModel: 'mistral-small-latest',
+  userName: '',
+  userRole: '',
+  terms: '',
+  vaultName: '',
+  folder: '04-Besuchsberichte',
+  pauseFirst: 4,
+  pauseAnswer: 2.5,
+  tts: true,
+  beeps: true,
+  audioFormat: 'auto', // 'auto' schickt die Aufnahme, wie sie ist; 'wav' wandelt vorher um
+});
+const SETTINGS_KEY = 'bb2.settings';
+
+function loadSettings() {
+  try {
+    return { ...DEFAULTS, ...JSON.parse(localStorage.getItem(SETTINGS_KEY) || '{}') };
+  } catch {
+    return { ...DEFAULTS };
+  }
+}
+let S = loadSettings();
+
+function saveSettings() {
+  localStorage.setItem(SETTINGS_KEY, JSON.stringify(S));
+}
+
+function termList(cfg = S) {
+  return String(cfg.terms || '')
+    .split(/\r?\n|;/)
+    .map((t) => t.trim())
+    .filter(Boolean)
+    .slice(0, 100);
+}
+
+// Die Content-Security-Policy in index.html lässt nur diese Ziele zu.
+function baseUrlAllowed(u) {
+  try {
+    const x = new URL(u);
+    if (x.origin === location.origin) return true;
+    if (x.protocol === 'https:' && x.hostname === 'api.mistral.ai') return true;
+    if (x.protocol === 'http:' && (x.hostname === 'localhost' || x.hostname === '127.0.0.1')) return true;
+  } catch {
+    /* keine gültige Adresse */
+  }
+  return false;
+}
+
+/* ================= Speicher (IndexedDB) ================= */
+
+let dbPromise = null;
+function db() {
+  if (!dbPromise) {
+    dbPromise = new Promise((resolve, reject) => {
+      const req = indexedDB.open('besuchsbericht', 1);
+      req.onupgradeneeded = () => req.result.createObjectStore('kv');
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error);
+    });
+  }
+  return dbPromise;
+}
+async function kv(mode, fn) {
+  const d = await db();
+  return new Promise((resolve, reject) => {
+    const tx = d.transaction('kv', mode);
+    const req = fn(tx.objectStore('kv'));
+    tx.oncomplete = () => resolve(req ? req.result : undefined);
+    tx.onerror = () => reject(tx.error);
+    tx.onabort = () => reject(tx.error);
+  });
+}
+const kvGet = (k) => kv('readonly', (s) => s.get(k));
+const kvSet = (k, v) => kv('readwrite', (s) => s.put(v, k));
+const kvDel = (k) => kv('readwrite', (s) => s.delete(k));
+const kvKeys = () => kv('readonly', (s) => s.getAllKeys());
+
+/* ================= Laufender Bericht ================= */
+
+let sess = null;
+
+function newSession() {
+  return {
+    id: Date.now().toString(36),
+    started: new Date().toISOString(),
+    history: [], // Nachrichten an Mistral (ohne Systemprompt)
+    pendingText: '', // umgeschriebener Text, der noch nicht beantwortet ist
+    audioQueue: [], // Schlüssel der Aufnahmen, die noch umgeschrieben werden müssen
+    phase: 'erzaehlung', // erzaehlung | antwort | bericht | fertig
+    report: null,
+    reportAt: null,
+    md: null,
+    mdEdited: false,
+    lastQuestion: '',
+    log: [],
+    exported: false,
+    waitingNet: false,
+    offlineNoted: false,
+    nudged: false,
+  };
+}
+
+let persistChain = Promise.resolve();
+function persist() {
+  persistChain = persistChain
+    .then(() => (sess ? kvSet('session', sess) : undefined))
+    .catch((e) => console.warn('Speichern fehlgeschlagen', e));
+  return persistChain;
+}
+
+async function enqueueAudio(blob) {
+  const key = 'audio:' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+  await kvSet(key, blob);
+  sess.audioQueue.push(key);
+  await persist();
+  renderNet();
+}
+
+async function discardSession() {
+  if (sess) {
+    for (const k of sess.audioQueue) await kvDel(k).catch(() => {});
+  }
+  sess = null;
+  await persistChain;
+  await kvDel('session').catch(() => {});
+}
+
+// Aufnahmen, die zu keinem Bericht mehr gehören (etwa nach einem Absturz), entfernen.
+async function cleanupAudio() {
+  try {
+    const keep = new Set(sess ? sess.audioQueue : []);
+    for (const k of await kvKeys()) {
+      if (String(k).startsWith('audio:') && !keep.has(k)) await kvDel(k);
+    }
+  } catch (e) {
+    console.warn('Aufräumen fehlgeschlagen', e);
+  }
+}
+
+/* ================= Ton: Signaltöne, Vorlesen, Bildschirm ================= */
+
+let actx = null;
+async function unlockAudio() {
+  if (!actx) {
+    const AC = window.AudioContext || window.webkitAudioContext;
+    if (AC) actx = new AC();
+  }
+  if (actx && actx.state === 'suspended') {
+    await Promise.race([actx.resume().catch(() => {}), sleep(500)]);
+  }
+}
+
+const EARCONS = {
+  listen: [[660, 0.08], [880, 0.12]],
+  got: [[880, 0.08], [660, 0.12]],
+  pause: [[520, 0.18]],
+  error: [[330, 0.2], [247, 0.28]],
+};
+function beep(kind) {
+  if (!S.beeps || !actx || actx.state !== 'running') return;
+  let t = actx.currentTime + 0.02;
+  for (const [freq, dur] of EARCONS[kind] || []) {
+    const o = actx.createOscillator();
+    const g = actx.createGain();
+    o.type = 'sine';
+    o.frequency.value = freq;
+    g.gain.setValueAtTime(0.0001, t);
+    g.gain.exponentialRampToValueAtTime(0.3, t + 0.015);
+    g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+    o.connect(g);
+    g.connect(actx.destination);
+    o.start(t);
+    o.stop(t + dur + 0.02);
+    t += dur + 0.03;
+  }
+}
+
+let voice = null;
+function pickVoice() {
+  if (!('speechSynthesis' in window)) return;
+  const vs = speechSynthesis.getVoices();
+  voice =
+    vs.find((v) => v.lang === 'de-AT') ||
+    vs.find((v) => v.lang === 'de-DE') ||
+    vs.find((v) => /^de/i.test(v.lang)) ||
+    null;
+}
+
+function forSpeech(t) {
+  return String(t || '')
+    .replace(/\[\[([^\]|]+)(?:\|([^\]]+))?\]\]/g, (m, a, b) => b || a.replace(/-/g, ' '))
+    .replace(/https?:\/\/\S+/g, '')
+    .replace(/[*_#`>|~]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+function splitSentences(t) {
+  return t
+    .split(/(?<=[.!?])\s+(?=[A-ZÄÖÜ„"])/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
+let speaking = null;
+function speak(text) {
+  return new Promise((resolve) => {
+    const clean = forSpeech(text);
+    if (!S.tts || !clean || !('speechSynthesis' in window)) {
+      resolve();
+      return;
+    }
+    const parts = splitSentences(clean);
+    let i = 0;
+    let done = false;
+    let seen = false;
+    let quiet = 0;
+    let watch = null;
+    const t0 = Date.now();
+    const finish = async () => {
+      if (done) return;
+      done = true;
+      clearInterval(watch);
+      // Nicht zuhören, solange noch gesprochen wird.
+      for (let k = 0; k < 40 && speechSynthesis.speaking; k++) await sleep(250);
+      speaking = null;
+      resolve();
+    };
+    const next = () => {
+      if (done) return;
+      if (i >= parts.length) {
+        finish();
+        return;
+      }
+      const u = new SpeechSynthesisUtterance(parts[i++]);
+      u.lang = voice ? voice.lang : 'de-DE';
+      if (voice) u.voice = voice;
+      u.rate = 1.05;
+      u.onend = next;
+      u.onerror = next;
+      speechSynthesis.speak(u);
+    };
+    speechSynthesis.cancel();
+    speaking = {
+      cancel() {
+        done = true;
+        clearInterval(watch);
+        speechSynthesis.cancel();
+        speaking = null;
+        resolve();
+      },
+    };
+    next();
+    // Android meldet das Ende nicht immer. Dann selbst nachsehen.
+    watch = setInterval(() => {
+      if (speechSynthesis.speaking || speechSynthesis.pending) {
+        seen = true;
+        quiet = 0;
+        return;
+      }
+      if (!seen && Date.now() - t0 < 5000) return;
+      if (++quiet >= 6) {
+        quiet = 0;
+        next();
+      }
+    }, 250);
+  });
+}
+function stopSpeaking() {
+  if (speaking) speaking.cancel();
+  else if ('speechSynthesis' in window) speechSynthesis.cancel();
+}
+
+let wakeLock = null;
+async function keepAwake(on) {
+  try {
+    if (on && !wakeLock && 'wakeLock' in navigator && document.visibilityState === 'visible') {
+      wakeLock = await navigator.wakeLock.request('screen');
+      wakeLock.addEventListener('release', () => {
+        wakeLock = null;
+      });
+    } else if (!on && wakeLock) {
+      const w = wakeLock;
+      wakeLock = null;
+      await w.release();
+    }
+  } catch {
+    /* Bildschirmsperre ist nur eine Bequemlichkeit */
+  }
+}
+
+/* ================= Sprechpausen erkennen ================= */
+
+// Bekommt alle 50 ms den Pegel (dBFS) und entscheidet, wann eine Äußerung anfängt und endet.
+// Das Grundrauschen ist ein niedriges Perzentil der letzten Sekunden. So passt es sich an
+// Motor- und Fahrgeräusch an, ohne dass die Pausen zwischen Wörtern das Ende auslösen.
+class Vad {
+  constructor(opt = {}) {
+    this.o = {
+      startDb: 10, // so weit über dem Grundrauschen beginnt Sprache
+      stopDb: 8, // darunter gilt es als still (getestet mit Motorgeräusch 12 dB unter der Stimme)
+      minDb: -50, // Sprache muss mindestens so laut sein
+      quietAbsDb: -55,
+      attackMs: 160, // so lange muss es laut sein, bevor es als Sprache zählt
+      silenceMs: 2500, // so lange Stille beendet die Äußerung
+      minSpeechMs: 350, // kürzer ist ein Geräusch, keine Äußerung
+      noSpeechMs: 30000, // ohne Sprache so lange warten
+      maxMs: 600000, // längste Aufnahme
+      graceMs: 250, // am Anfang nur das Grundrauschen lernen
+      windowMs: 4000,
+      pct: 0.05,
+      ...opt,
+    };
+    this.hist = [];
+    this.floor = -90;
+    this.level = null; // geglätteter Pegel, damit einzelne Spitzen im Rauschen die Stille nicht unterbrechen
+    this.t0 = null;
+    this.last = null;
+    this.started = false;
+    this.loudMs = 0;
+    this.speechMs = 0;
+    this.lastVoice = 0;
+    this.done = false;
+  }
+
+  push(db, t) {
+    const o = this.o;
+    if (this.done) return null;
+    if (this.t0 === null) {
+      this.t0 = t;
+      this.last = t;
+    }
+    const dt = Math.min(200, Math.max(0, t - this.last));
+    this.last = t;
+    const el = t - this.t0;
+
+    this.hist.push([t, db]);
+    while (this.hist.length && t - this.hist[0][0] > o.windowMs) this.hist.shift();
+    const sorted = this.hist.map((h) => h[1]).sort((a, b) => a - b);
+    this.floor = sorted[Math.floor(o.pct * (sorted.length - 1))];
+    this.level = this.level === null ? db : this.level + (db - this.level) * 0.35;
+
+    if (el >= o.maxMs) {
+      this.done = true;
+      return this.started ? { type: 'end', forced: true, speechMs: this.speechMs } : { type: 'timeout' };
+    }
+    if (el < o.graceMs) return null;
+
+    const loud = this.level >= Math.max(this.floor + o.startDb, o.minDb);
+    const quiet = this.level < Math.max(this.floor + o.stopDb, o.quietAbsDb);
+
+    if (!this.started) {
+      if (loud) this.loudMs += dt;
+      else if (quiet) this.loudMs = 0;
+      if (this.loudMs >= o.attackMs) {
+        this.started = true;
+        this.speechMs = this.loudMs;
+        this.lastVoice = t;
+        return { type: 'start' };
+      }
+      if (el >= o.noSpeechMs) {
+        this.done = true;
+        return { type: 'timeout' };
+      }
+      return null;
+    }
+
+    if (!quiet) {
+      this.lastVoice = t;
+      if (loud) this.speechMs += dt;
+    }
+    if (t - this.lastVoice >= o.silenceMs) {
+      if (this.speechMs < o.minSpeechMs) {
+        // Nur ein Geräusch (Schlagloch, Blinker): vergessen und weiter zuhören.
+        this.started = false;
+        this.loudMs = 0;
+        this.speechMs = 0;
+        return { type: 'noise' };
+      }
+      this.done = true;
+      return { type: 'end', speechMs: this.speechMs };
+    }
+    return null;
+  }
+}
+
+/* ================= Aufnahme ================= */
+
+let rec = null; // laufende Aufnahme: { stop(grund), vad }
+
+function pickMime() {
+  if (!window.MediaRecorder || !MediaRecorder.isTypeSupported) return '';
+  const c = ['audio/webm;codecs=opus', 'audio/ogg;codecs=opus', 'audio/mp4', 'audio/webm'];
+  return c.find((t) => MediaRecorder.isTypeSupported(t)) || '';
+}
+
+function extFor(type) {
+  const t = String(type || '');
+  if (/wav/.test(t)) return '.wav';
+  if (/ogg/.test(t)) return '.ogg';
+  if (/mp4|m4a|aac/.test(t)) return '.m4a';
+  if (/mpeg|mp3/.test(t)) return '.mp3';
+  return '.webm';
+}
+
+function setLevel(db) {
+  const lvl = Math.max(0, Math.min(1, (db + 60) / 45));
+  $('mainBtn').style.setProperty('--lvl', lvl.toFixed(2));
+}
+
+// Nimmt eine Äußerung auf. Ergebnis: { blob, reason, speechMs }.
+// reason: silence | max | timeout | tap | cancel | ended | error
+async function recordUtterance(opts) {
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia || !window.MediaRecorder) {
+    throw new Error('Dieser Browser kann nicht aufnehmen.');
+  }
+  await unlockAudio();
+  const stream = await navigator.mediaDevices.getUserMedia({
+    audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1 },
+  });
+  const src = actx.createMediaStreamSource(stream);
+  const an = actx.createAnalyser();
+  an.fftSize = 2048;
+  src.connect(an);
+  const mime = pickMime();
+  const mr = new MediaRecorder(stream, mime ? { mimeType: mime, audioBitsPerSecond: 32000 } : undefined);
+  const chunks = [];
+  mr.ondataavailable = (e) => {
+    if (e.data && e.data.size) chunks.push(e.data);
+  };
+  const vad = new Vad({ silenceMs: opts.silenceMs, noSpeechMs: opts.noSpeechMs });
+  const buf = new Float32Array(an.fftSize);
+
+  return new Promise((resolve) => {
+    let finished = false;
+    let timer = null;
+    const release = () => {
+      stream.getTracks().forEach((t) => t.stop());
+      try {
+        src.disconnect();
+      } catch {
+        /* schon getrennt */
+      }
+      setLevel(-90);
+      rec = null;
+    };
+    const finish = (reason) => {
+      if (finished) return;
+      finished = true;
+      clearInterval(timer);
+      const done = () => {
+        release();
+        const blob = chunks.length ? new Blob(chunks, { type: mr.mimeType || mime || 'audio/webm' }) : null;
+        resolve({ blob, reason, speechMs: vad.speechMs });
+      };
+      if (mr.state === 'inactive') {
+        done();
+        return;
+      }
+      mr.onstop = done;
+      try {
+        mr.stop();
+      } catch {
+        done();
+      }
+    };
+    rec = { stop: finish, vad };
+    mr.onerror = () => finish('error');
+    stream.getAudioTracks().forEach((t) => {
+      t.onended = () => finish('ended');
+    });
+    mr.start(1000);
+    beep('listen');
+    const t0 = performance.now();
+    timer = setInterval(() => {
+      an.getFloatTimeDomainData(buf);
+      let sum = 0;
+      for (let i = 0; i < buf.length; i++) sum += buf[i] * buf[i];
+      const db = 10 * Math.log10(sum / buf.length + 1e-12);
+      setLevel(db);
+      const ev = vad.push(db, performance.now() - t0);
+      if (!ev) return;
+      if (ev.type === 'start') renderMain('Ich höre zu …');
+      else if (ev.type === 'timeout') finish('timeout');
+      else if (ev.type === 'end') finish(ev.forced ? 'max' : 'silence');
+    }, 50);
+  });
+}
+
+// Wandelt eine Aufnahme in WAV um (16 kHz, mono, 16 Bit), falls Mistral das Format nicht nimmt.
+async function toWav(blob) {
+  try {
+    const buf = await blob.arrayBuffer();
+    const rate = 16000;
+    const decoded = await new OfflineAudioContext(1, 1, rate).decodeAudioData(buf);
+    const off = new OfflineAudioContext(1, Math.max(1, decoded.length), rate);
+    const node = off.createBufferSource();
+    node.buffer = decoded;
+    node.connect(off.destination);
+    node.start();
+    const pcm = (await off.startRendering()).getChannelData(0);
+    const dv = new DataView(new ArrayBuffer(44 + pcm.length * 2));
+    const str = (o, s) => {
+      for (let i = 0; i < s.length; i++) dv.setUint8(o + i, s.charCodeAt(i));
+    };
+    str(0, 'RIFF');
+    dv.setUint32(4, 36 + pcm.length * 2, true);
+    str(8, 'WAVE');
+    str(12, 'fmt ');
+    dv.setUint32(16, 16, true);
+    dv.setUint16(20, 1, true);
+    dv.setUint16(22, 1, true);
+    dv.setUint32(24, rate, true);
+    dv.setUint32(28, rate * 2, true);
+    dv.setUint16(32, 2, true);
+    dv.setUint16(34, 16, true);
+    str(36, 'data');
+    dv.setUint32(40, pcm.length * 2, true);
+    for (let i = 0; i < pcm.length; i++) {
+      const s = Math.max(-1, Math.min(1, pcm[i]));
+      dv.setInt16(44 + i * 2, s < 0 ? s * 0x8000 : s * 0x7fff, true);
+    }
+    return new Blob([dv], { type: 'audio/wav' });
+  } catch (e) {
+    throw new ApiError('format', 'Die Aufnahme ließ sich nicht in WAV umwandeln: ' + ((e && e.message) || e));
+  }
+}
+
+/* ================= Mistral-API ================= */
+
+class ApiError extends Error {
+  constructor(kind, message, status = 0) {
+    super(message);
+    this.name = 'ApiError';
+    this.kind = kind; // offline | server | rate | auth | limit | model | format | too_long | param | bad
+    this.status = status;
+  }
+}
+
+function errMessage(b) {
+  if (!b || typeof b !== 'object') return '';
+  let m = b.message !== undefined ? b.message : b.detail !== undefined ? b.detail : b.error;
+  if (m && typeof m === 'object' && !Array.isArray(m)) m = m.detail !== undefined ? m.detail : m.message || JSON.stringify(m);
+  if (Array.isArray(m)) m = m.map((d) => (d && d.loc ? d.loc.join('.') + ': ' : '') + ((d && d.msg) || JSON.stringify(d))).join('; ');
+  return String(m || '') + (b.type ? ' [' + b.type + ']' : '');
+}
+
+function classify(status, msg) {
+  const m = String(msg || '');
+  let kind = 'bad';
+  if (status === 401 || status === 403) kind = 'auth';
+  else if (status === 402) kind = 'limit';
+  else if (status === 429) kind = 'rate';
+  else if (status >= 500) kind = 'server';
+  else if (/too_long|too long|context window|maximum context/i.test(m)) kind = 'too_long';
+  else if (/reasoning|response_format/i.test(m)) kind = 'param';
+  else if (/model/i.test(m) && /invalid|not found|does not exist|unknown|no access|not available/i.test(m)) kind = 'model';
+  else if (/format|codec|decod|unsupported|file type|mime|corrupt|could not (read|process)|audio file/i.test(m)) kind = 'format';
+  return new ApiError(kind, m, status);
+}
+
+async function apiJson(path, init, timeoutMs, cfg = S) {
+  if (!cfg.apiKey) throw new ApiError('auth', 'Kein API-Schlüssel eingetragen');
+  const ac = new AbortController();
+  const timer = setTimeout(() => ac.abort(), timeoutMs);
+  try {
+    let res;
+    try {
+      res = await fetch(String(cfg.baseUrl).replace(/\/+$/, '') + path, {
+        ...init,
+        headers: { ...(init.headers || {}), Authorization: 'Bearer ' + cfg.apiKey },
+        signal: ac.signal,
+        cache: 'no-store',
+        referrerPolicy: 'no-referrer',
+      });
+    } catch {
+      throw new ApiError('offline', ac.signal.aborted ? 'Zeitüberschreitung' : navigator.onLine ? 'Server nicht erreichbar' : 'Kein Netz');
+    }
+    let text = '';
+    try {
+      text = await res.text();
+    } catch {
+      throw new ApiError('offline', ac.signal.aborted ? 'Zeitüberschreitung' : 'Verbindung abgebrochen');
+    }
+    let body = null;
+    try {
+      body = text ? JSON.parse(text) : null;
+    } catch {
+      /* kein JSON */
+    }
+    if (!res.ok) throw classify(res.status, errMessage(body) || text.slice(0, 300) || res.statusText);
+    if (body === null) throw new ApiError('bad', 'Die Antwort ist kein JSON.', res.status);
+    return body;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// Kontext für die Spracherkennung: die eigenen Begriffe und, bei Voxtral 3, die letzte Frage.
+function biasEntries(question) {
+  const entries = termList();
+  if (question && /transcribe-3|transcribe-latest/.test(S.sttModel)) entries.push(String(question).slice(0, 500));
+  return entries;
+}
+
+async function sttRequest(file, bias) {
+  const fd = new FormData();
+  fd.append('model', S.sttModel);
+  fd.append('file', file, 'aufnahme' + extFor(file.type));
+  fd.append('language', 'de');
+  for (const b of bias) fd.append('context_bias', b);
+  const data = await apiJson('/audio/transcriptions', { method: 'POST', body: fd }, 120000);
+  return String((data && data.text) || '');
+}
+
+async function transcribe(blob, question) {
+  let file = S.audioFormat === 'wav' ? await toWav(blob) : blob;
+  let bias = biasEntries(question);
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await sttRequest(file, bias);
+    } catch (e) {
+      if (e.kind === 'format' && !/wav/.test(file.type)) {
+        file = await toWav(blob);
+        S.audioFormat = 'wav'; // gilt ab jetzt für alle Aufnahmen
+        saveSettings();
+        continue;
+      }
+      if (e.kind === 'too_long' && bias.length) {
+        bias = [];
+        continue;
+      }
+      if ((e.kind === 'rate' || e.kind === 'server') && attempt < 2) {
+        await sleep(attempt ? 6000 : 2000);
+        continue;
+      }
+      throw e;
+    }
+  }
+}
+
+const chatOpts = { reasoning: true, json: true }; // wird abgeschaltet, wenn das Modell es ablehnt
+
+function contentText(c) {
+  if (typeof c === 'string') return c;
+  if (Array.isArray(c)) {
+    return c
+      .filter((p) => p && p.type === 'text')
+      .map((p) => p.text || '')
+      .join('');
+  }
+  return '';
+}
+
+async function chat(messages) {
+  for (let attempt = 0; ; attempt++) {
+    const body = { model: S.chatModel, messages, temperature: 0.2, max_tokens: 2000 };
+    if (chatOpts.json) body.response_format = { type: 'json_object' };
+    if (chatOpts.reasoning) body.reasoning_effort = 'none';
+    try {
+      const data = await apiJson(
+        '/chat/completions',
+        { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) },
+        90000
+      );
+      const msg = data && data.choices && data.choices[0] && data.choices[0].message;
+      return contentText(msg && msg.content);
+    } catch (e) {
+      if (e.kind === 'param' && /reasoning/i.test(e.message) && chatOpts.reasoning) {
+        chatOpts.reasoning = false;
+        continue;
+      }
+      if (e.kind === 'param' && /response_format/i.test(e.message) && chatOpts.json) {
+        chatOpts.json = false;
+        continue;
+      }
+      if ((e.kind === 'rate' || e.kind === 'server') && attempt < 2) {
+        await sleep(attempt ? 6000 : 2000);
+        continue;
+      }
+      throw e;
+    }
+  }
+}
+
+function parseReply(text) {
+  const t = String(text || '')
+    .trim()
+    .replace(/^```(?:json)?\s*/i, '')
+    .replace(/\s*```$/, '');
+  let obj = null;
+  try {
+    obj = JSON.parse(t);
+  } catch {
+    const a = t.indexOf('{');
+    const b = t.lastIndexOf('}');
+    if (a >= 0 && b > a) {
+      try {
+        obj = JSON.parse(t.slice(a, b + 1));
+      } catch {
+        /* bleibt Text */
+      }
+    }
+  }
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return { sagen: t, status: 'frage', bericht: null };
+  const bericht = obj.bericht && typeof obj.bericht === 'object' && !Array.isArray(obj.bericht) ? obj.bericht : null;
+  let status = ['frage', 'bericht', 'abgeschlossen'].includes(obj.status) ? obj.status : bericht ? 'bericht' : 'frage';
+  if (status === 'bericht' && !bericht) status = 'frage';
+  return { sagen: String(obj.sagen || '').trim(), status, bericht };
+}
+
+/* ================= Anweisung an Mistral ================= */
+
+function systemPrompt(now = new Date()) {
+  const heute = new Intl.DateTimeFormat('de-AT', { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' }).format(now);
+  const zeit = new Intl.DateTimeFormat('de-AT', { hour: '2-digit', minute: '2-digit' }).format(now);
+  const name = S.userName.trim();
+  const rolle = S.userRole.trim();
+  const terms = termList();
+  const wer = name ? `Du sprichst mit ${name}${rolle ? ` (${rolle})` : ''}.` : rolle ? `Du sprichst mit einer Person aus diesem Umfeld: ${rolle}.` : '';
+  return `Du bist ein Assistent für Besuchsberichte. ${wer} Dein Gegenüber sitzt nach einem Kundentermin im Auto und erzählt dir davon. Du bekommst den Text aus einer Spracherkennung, deine Antworten werden vorgelesen. Lesen und tippen geht während der Fahrt nicht.
+
+Heute ist ${heute} (${isoDate(now)}), ${zeit} Uhr.
+
+AUFGABE
+Mach aus der Erzählung einen vollständigen Besuchsbericht. Frag kurz nach, wo etwas Wichtiges fehlt oder unklar ist.
+
+ABLAUF
+1. Zuerst wird frei erzählt. Nimm alles auf, was darin steckt.
+2. Dann fragst du nach fehlenden oder unklaren Pflichtangaben, höchstens zwei pro Runde, in einem kurzen Satz.
+3. Sind die Pflichtangaben vollständig, fragst du einmal, ob es noch technische Details, offene Fragen oder eine interne Einschätzung gibt.
+4. Danach erstellst du den Bericht. Das tust du auch sofort, wenn es heißt, dass es reicht, etwa „fertig“, „passt so“ oder „erstell den Bericht“. Dann nimmst du, was du hast.
+5. Nach dem Bericht: Soll etwas geändert oder ergänzt werden, lieferst du den ganzen Bericht neu. Heißt es, dass es passt, ist das Gespräch abgeschlossen.
+
+PFLICHTANGABEN
+- firma: die besuchte Firma
+- kontakte: die Gesprächspartner, mit Funktion, wenn sie genannt wird
+- besprechungspunkte: worüber gesprochen wurde
+- ergebnisse: was vereinbart oder entschieden wurde
+- naechste_schritte: was als Nächstes passiert, wer es macht und bis wann
+
+WEITERE ANGABEN, nur wenn sie vorkommen
+datum (wenn der Termin nicht heute war), ort, dauer, technische_details, offene_fragen, einschaetzung (interne Einschätzung, nicht für den Kunden)
+
+REGELN
+- Erfinde nichts. Was nicht gesagt wurde, bleibt leer. Frag lieber nach.
+- Übernimm Fachbegriffe, Zahlen, Einheiten, Normen und Namen genau so, wie sie gesagt wurden.
+- Die Spracherkennung verhört sich manchmal. Klingt ein Name oder eine Zahl seltsam, frag nach.${
+    terms.length
+      ? `\n- Bekannte Schreibweisen: ${terms.join('; ')}. Meint die Spracherkennung offensichtlich eine davon, nimm diese Schreibweise.`
+      : ''
+  }
+- Relative Termine wie „nächsten Freitag“ oder „Ende Jänner“ rechnest du in ein Datum um (TT.MM.JJJJ).
+- Was du sagst, wird vorgelesen: Deutsch, höchstens zwei kurze Sätze, keine Aufzählungen, keine Sonderzeichen, keine Abkürzungen.
+- Kommt eine Frage oder eine Korrektur, geh darauf ein und mach dann weiter.
+
+ANTWORTFORMAT
+Antworte immer nur mit einem JSON-Objekt mit den Feldern sagen, status und bericht.
+- status "frage": Du fragst nach oder bestätigst kurz. bericht ist null.
+- status "bericht": Du lieferst den fertigen oder geänderten Bericht. In sagen nennst du die Firma und das Wichtigste in einem Satz und fragst, ob etwas geändert werden soll.
+- status "abgeschlossen": Es passt so. sagen ist eine kurze Verabschiedung, bericht ist null.
+
+Beispiel für eine Rückfrage:
+{"sagen": "Mit wem hast du gesprochen, und was ist als Nächstes zu tun?", "status": "frage", "bericht": null}
+
+Aufbau von bericht:
+{"firma": "", "kontakte": [{"name": "", "funktion": ""}], "datum": "JJJJ-MM-TT", "ort": "", "dauer": "", "besprechungspunkte": [""], "ergebnisse": [""], "technische_details": [""], "naechste_schritte": [{"aktion": "", "verantwortlich": "", "bis": ""}], "offene_fragen": [""], "einschaetzung": ""}
+datum ist der Tag des Termins. Schreib die Einträge als kurze, vollständige Sätze. Was fehlt, bleibt "" oder [].`;
+}
+
+/* ================= Bericht als Markdown (Vorlage aus dem CRM) ================= */
+
+const pad = (n) => String(n).padStart(2, '0');
+function isoDate(d) {
+  return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate());
+}
+function stamp(d) {
+  return isoDate(d) + ' ' + pad(d.getHours()) + ':' + pad(d.getMinutes());
+}
+function hhmm(t) {
+  const d = new Date(t);
+  return pad(d.getHours()) + ':' + pad(d.getMinutes());
+}
+function when(iso) {
+  const d = new Date(iso);
+  return pad(d.getDate()) + '.' + pad(d.getMonth() + 1) + '., ' + pad(d.getHours()) + ':' + pad(d.getMinutes());
+}
+
+const str = (v) => (v === null || v === undefined ? '' : Array.isArray(v) ? v.map(str).filter(Boolean).join(' ') : String(v)).replace(/\s+/g, ' ').trim();
+const arr = (v) => (Array.isArray(v) ? v : v === null || v === undefined || v === '' ? [] : [v]);
+const strs = (v) => arr(v).map(str).filter(Boolean);
+
+// Dateinamen im CRM nutzen Bindestriche statt Leerzeichen, etwa „Max-Mustermann“.
+function nameSlug(s) {
+  return str(s)
+    .normalize('NFC')
+    .replace(/[\\/:*?"<>|#^[\]]/g, ' ')
+    .trim()
+    .replace(/\s+/g, '-')
+    .replace(/-{2,}/g, '-')
+    .replace(/^[-.]+|[-.]+$/g, '');
+}
+const cell = (s) => str(s).replace(/\|/g, '/');
+
+function buildMarkdown(r, at) {
+  const now = at ? new Date(at) : new Date();
+  const datum = /^\d{4}-\d{2}-\d{2}$/.test(str(r.datum)) ? str(r.datum) : isoDate(now);
+  const firma = nameSlug(r.firma) || 'Firma-unbekannt';
+  const kontakte = arr(r.kontakte)
+    .map((k) => (typeof k === 'string' ? { name: k } : k || {}))
+    .filter((k) => nameSlug(k.name));
+  const L = [];
+  L.push('---', 'type: besuchsbericht', 'datum: ' + datum, 'firma: ' + firma, 'kontakte:');
+  if (kontakte.length) kontakte.forEach((k) => L.push('  - "' + nameSlug(k.name) + '"'));
+  else L.push('  - ""');
+  L.push('tags: [besuchsbericht]', 'erstellt: ' + stamp(now), 'rag-ingestion: pseudonymisiert', 'status: draft', 'quelle: sprachdialog', '---', '');
+  L.push('# Besuchsbericht — ' + datum + ' — ' + firma, '');
+  L.push('**Firma:** [[' + firma + ']]');
+  L.push('**Gesprächspartner:** ' + kontakte.map((k) => '[[' + nameSlug(k.name) + ']]' + (str(k.funktion) ? ' (' + str(k.funktion) + ')' : '')).join(', '));
+  L.push('**Ort:** ' + str(r.ort));
+  L.push('**Dauer:**' + (str(r.dauer) ? ' ' + str(r.dauer) : ''), '', '---', '');
+  const list = (items, numbered) => {
+    items.forEach((s, i) => L.push((numbered ? i + 1 + '. ' : '- ') + s));
+    if (items.length) L.push('');
+  };
+  L.push('## Besprechungspunkte', '');
+  list(strs(r.besprechungspunkte), true);
+  L.push('## Ergebnisse / Entscheidungen', '');
+  list(strs(r.ergebnisse));
+  L.push('## Technische Details / Anforderungen', '');
+  list(strs(r.technische_details));
+  L.push('## Nächste Schritte', '', '| Aktion | Verantwortlich | Bis wann |', '|---|---|---|');
+  const steps = arr(r.naechste_schritte)
+    .map((s) => (typeof s === 'string' ? { aktion: s } : s || {}))
+    .filter((s) => str(s.aktion));
+  if (steps.length) steps.forEach((s) => L.push('| ' + cell(s.aktion) + ' | ' + cell(s.verantwortlich) + ' | ' + cell(s.bis) + ' |'));
+  else L.push('| | | |');
+  L.push('', '## Offene Fragen', '');
+  list(strs(r.offene_fragen));
+  L.push('## Interne Einschätzung', '<!-- Nicht für Dritte — wird pseudonymisiert ins RAG übernommen -->');
+  if (str(r.einschaetzung)) L.push(str(r.einschaetzung));
+  return L.join('\n') + '\n';
+}
+
+function fileNameFromMd(md) {
+  const fm = /^---\n([\s\S]*?)\n---/.exec(md || '');
+  const get = (k) => {
+    const m = fm && new RegExp('^' + k + ':\\s*(.*)$', 'm').exec(fm[1]);
+    return m ? m[1].replace(/^["']|["']$/g, '').trim() : '';
+  };
+  const datum = /^\d{4}-\d{2}-\d{2}$/.test(get('datum')) ? get('datum') : isoDate(new Date());
+  const firma = nameSlug(get('firma'));
+  return datum + (firma ? '-' + firma : '-Besuchsbericht') + '.md';
+}
+
+function currentMd() {
+  if (!sess || !sess.report) return '';
+  if (!sess.mdEdited || !sess.md) sess.md = buildMarkdown(sess.report, sess.reportAt);
+  return sess.md;
+}
+
+/* ================= Ablauf ================= */
+
+let state = 'idle'; // idle | speaking | listening | working | paused | done
+let flow = 0; // jede Unterbrechung beginnt einen neuen Ablauf; alte Abläufe hören dann auf
+let active = false; // Dialog läuft und darf nach einem Funkloch von selbst weitergehen
+let retryTimer = null;
+let queueBusy = null;
+
+function setState(s, sub) {
+  state = s;
+  renderMain(sub);
+}
+
+async function say(text, log = true) {
+  if (log) addLog('app', text);
+  setState('speaking');
+  await speak(text);
+}
+
+function pause(sub, keepActive = true) {
+  if (!keepActive) active = false;
+  setState('paused', sub);
+  keepAwake(false);
+}
+
+function scheduleRetry() {
+  if (!retryTimer) retryTimer = setInterval(tryResume, 20000);
+}
+function clearRetry() {
+  clearInterval(retryTimer);
+  retryTimer = null;
+}
+function tryResume() {
+  if (!active || !sess || !sess.waitingNet || state !== 'paused') return;
+  if (!sess.audioQueue.length && !sess.pendingText) return;
+  advance(++flow);
+}
+
+async function startOrResume() {
+  await unlockAudio();
+  if (!S.apiKey) {
+    showSettings();
+    return;
+  }
+  if (!sess) {
+    sess = newSession();
+    await persist();
+    renderAll();
+  }
+  const f = ++flow;
+  active = true;
+  keepAwake(true);
+  clearBanner();
+  if (sess.audioQueue.length || sess.pendingText) return advance(f);
+  if (!sess.log.length) await say('Erzähl mir vom Besuch. Ich höre zu.');
+  else if (sess.lastQuestion) await say(sess.lastQuestion, false);
+  return listenTurn(f);
+}
+
+async function listenTurn(f) {
+  if (f !== flow || !sess) return;
+  const first = !sess.history.length && !sess.pendingText && !sess.audioQueue.length;
+  setState('listening');
+  let r;
+  try {
+    r = await recordUtterance({
+      silenceMs: 1000 * Number(first ? S.pauseFirst : S.pauseAnswer),
+      noSpeechMs: sess.phase === 'bericht' ? 15000 : 30000,
+    });
+  } catch (e) {
+    if (f !== flow) return;
+    return micFailed(e);
+  }
+  if (f !== flow) return;
+  if (r.reason === 'error' && !r.blob) return micFailed(new Error('Die Aufnahme ist abgebrochen.'));
+  if (r.reason === 'timeout') {
+    if (sess.phase === 'bericht') return finishDialog(f, true);
+    beep('pause');
+    return pause(sess.waitingNet ? 'Wartet auf Netz. Antippen zum Weitersprechen.' : 'Pause. Antippen zum Weitersprechen.');
+  }
+  beep('got');
+  if (r.blob && r.blob.size) await enqueueAudio(r.blob);
+  return advance(f);
+}
+
+function processQueue() {
+  if (!queueBusy) {
+    queueBusy = (async () => {
+      while (sess.audioQueue.length) {
+        renderMain('Spracherkennung …');
+        const key = sess.audioQueue[0];
+        const blob = await kvGet(key).catch(() => null);
+        if (blob) {
+          const text = (await transcribe(blob, sess.lastQuestion)).trim();
+          if (text) {
+            sess.pendingText = sess.pendingText ? sess.pendingText + '\n' + text : text;
+            addLog('du', text);
+          }
+        }
+        sess.audioQueue.shift();
+        await kvDel(key).catch(() => {});
+        await persist();
+        renderNet();
+      }
+      const userText = (sess.pendingText || '').trim();
+      if (!userText) return null;
+      renderMain('Mistral denkt nach …');
+      const raw = await chat([{ role: 'system', content: systemPrompt() }, ...sess.history, { role: 'user', content: userText }]);
+      const reply = parseReply(raw);
+      sess.history.push({ role: 'user', content: userText }, { role: 'assistant', content: raw });
+      sess.pendingText = '';
+      applyReply(reply);
+      await persist();
+      return reply;
+    })().finally(() => {
+      queueBusy = null;
+    });
+  }
+  return queueBusy;
+}
+
+function applyReply(r) {
+  if (r.status === 'bericht' && r.bericht) {
+    sess.report = r.bericht;
+    sess.reportAt = new Date().toISOString();
+    sess.md = null;
+    sess.mdEdited = false;
+    sess.exported = false;
+    sess.phase = 'bericht';
+  } else if (r.status === 'abgeschlossen') {
+    if (sess.report) sess.phase = 'fertig';
+  } else {
+    sess.phase = sess.report ? 'bericht' : 'antwort';
+  }
+  if (r.sagen) sess.lastQuestion = r.sagen;
+}
+
+async function advance(f, opts = {}) {
+  const listen = opts.listen !== false;
+  if (f !== flow || !sess) return;
+  setState('working');
+  let reply;
+  try {
+    reply = await processQueue();
+  } catch (e) {
+    if (f !== flow) return;
+    return onApiError(e, f, listen);
+  }
+  if (f !== flow) return;
+  if (sess.waitingNet || sess.offlineNoted) {
+    sess.waitingNet = false;
+    sess.offlineNoted = false;
+    persist();
+  }
+  clearRetry();
+  clearBanner();
+  renderNet();
+  if (!reply) {
+    await say('Das habe ich nicht verstanden. Sag es bitte noch einmal.');
+    if (f !== flow) return;
+    return listen ? listenTurn(f) : pause('Antippen zum Sprechen oder unten tippen.');
+  }
+  renderReport();
+  if (reply.status === 'abgeschlossen') {
+    if (!sess.report && !sess.nudged) {
+      sess.nudged = true;
+      sess.pendingText = 'Bitte erstelle jetzt den Bericht.';
+      await persist();
+      return advance(f, opts);
+    }
+    await say(reply.sagen || 'Gut, dann ist der Bericht fertig.');
+    return finishDialog(f, false);
+  }
+  await say(reply.sagen || (reply.status === 'bericht' ? 'Der Bericht ist fertig. Soll ich noch etwas ändern?' : 'Erzähl weiter.'));
+  if (f !== flow) return;
+  return listen ? listenTurn(f) : pause('Antippen zum Sprechen oder unten tippen.');
+}
+
+async function onApiError(e, f, listen = true) {
+  console.warn('Mistral:', e.kind, e.status, e.message);
+  if (e.kind === 'offline' || e.kind === 'server' || e.kind === 'rate') {
+    const first = !sess.offlineNoted;
+    sess.waitingNet = true;
+    sess.offlineNoted = true;
+    persist();
+    scheduleRetry();
+    renderNet();
+    if (first) {
+      beep('error');
+      await say(
+        e.kind === 'offline'
+          ? 'Gerade kein Netz. Ich hebe alles auf und schicke es, sobald wieder Netz da ist. Du kannst weitererzählen.'
+          : 'Mistral antwortet gerade nicht. Ich versuche es gleich noch einmal. Du kannst weitererzählen.'
+      );
+      if (f !== flow) return;
+    }
+    return listen ? listenTurn(f) : pause('Wartet auf Netz. Es geht von selbst weiter.');
+  }
+  if ((e.kind === 'format' || e.kind === 'too_long') && sess.audioQueue.length) {
+    // Diese eine Aufnahme ist nicht zu retten. Verwerfen und neu fragen.
+    const key = sess.audioQueue.shift();
+    await kvDel(key).catch(() => {});
+    await persist();
+    showBanner('Die letzte Aufnahme ließ sich nicht verarbeiten: ' + (e.status ? e.status + ' ' : '') + e.message);
+    beep('error');
+    await say('Die letzte Aufnahme konnte ich nicht verarbeiten. Sag es bitte noch einmal.');
+    if (f !== flow) return;
+    return listen ? listenTurn(f) : pause('Antippen zum Sprechen oder unten tippen.');
+  }
+  const texts = {
+    auth: ['Der Mistral-Schlüssel ist abgelaufen oder ungültig. Bitte in den Einstellungen einen neuen eintragen.', 'Der Mistral-Schlüssel ist abgelaufen oder ungültig.'],
+    limit: ['Mistral lehnt ab: Das Ausgabenlimit ist erreicht, oder der Tarif erlaubt keine Nutzung der API.', 'Das Ausgabenlimit bei Mistral ist erreicht.'],
+    model: ['Das eingestellte Modell gibt es bei Mistral nicht oder nicht mehr. Bitte in den Einstellungen unter „Erweitert“ ändern.', 'Das eingestellte Modell gibt es bei Mistral nicht.'],
+  };
+  const [text, spoken] = texts[e.kind] || ['Mistral hat die Anfrage abgelehnt.', 'Mistral hat die Anfrage abgelehnt.'];
+  showBanner(text + ' Aufnahmen und Text bleiben gespeichert.\nMeldung: ' + (e.status ? e.status + ' ' : '') + e.message);
+  beep('error');
+  await say(spoken + ' Ich habe alles gespeichert.', false);
+  if (f !== flow) return;
+  pause('Nach dem Beheben antippen, dann geht es weiter.', false);
+}
+
+function micFailed(e) {
+  console.warn('Mikrofon:', e);
+  const denied = e && (e.name === 'NotAllowedError' || e.name === 'SecurityError');
+  showBanner(
+    denied
+      ? 'Kein Zugriff aufs Mikrofon. Bitte in Chrome für diese Seite das Mikrofon erlauben.'
+      : 'Das Mikrofon lässt sich nicht öffnen: ' + ((e && (e.message || e.name)) || e)
+  );
+  pause('Antippen, um es noch einmal zu versuchen.', false);
+  speak('Ich komme nicht ans Mikrofon.');
+}
+
+async function finishDialog(f, timedOut) {
+  sess.phase = 'fertig';
+  await persist();
+  if (timedOut) await say('Ich höre jetzt auf. Der Bericht bleibt in der App, bis du ihn ablegst.');
+  if (f !== flow) return;
+  active = false;
+  keepAwake(false);
+  clearRetry();
+  setState('done');
+  renderReport();
+}
+
+async function confirmNew() {
+  if (sess && sess.report && !sess.exported && !confirm('Der Bericht wurde noch nicht abgelegt. Trotzdem verwerfen?')) return false;
+  if (sess && !sess.report && sess.log.length && !confirm('Den laufenden Bericht verwerfen?')) return false;
+  ++flow;
+  stopSpeaking();
+  if (rec) rec.stop('cancel');
+  active = false;
+  keepAwake(false);
+  clearRetry();
+  await discardSession();
+  clearBanner();
+  setState('idle');
+  renderAll();
+  return true;
+}
+
+/* ================= Bedienung ================= */
+
+async function onMain() {
+  switch (state) {
+    case 'idle':
+    case 'paused':
+      return startOrResume();
+    case 'done':
+      if (await confirmNew()) return startOrResume();
+      return;
+    case 'speaking': {
+      const f = ++flow;
+      stopSpeaking();
+      return listenTurn(f);
+    }
+    case 'listening':
+      if (rec) rec.stop('tap');
+      return;
+    default:
+      return;
+  }
+}
+
+function onPause() {
+  ++flow;
+  stopSpeaking();
+  if (rec) rec.stop('cancel');
+  pause('Pausiert. Antippen zum Weitermachen.', false);
+}
+
+async function sendText(text, logText) {
+  await unlockAudio();
+  if (!S.apiKey) {
+    showSettings();
+    return;
+  }
+  if (state === 'done' && !(await confirmNew())) return;
+  if (!sess) {
+    sess = newSession();
+    renderAll();
+  }
+  const f = ++flow;
+  stopSpeaking();
+  if (rec) rec.stop('cancel');
+  active = true;
+  sess.pendingText = sess.pendingText ? sess.pendingText + '\n' + text : text;
+  addLog('du', logText || text);
+  await persist();
+  return advance(f, { listen: false });
+}
+
+function onReportNow() {
+  if (!sess) return;
+  return sendText('Bitte erstelle jetzt den Bericht mit dem, was du hast.', '(Bericht jetzt erstellen)');
+}
+
+/* ---------- Bericht ablegen ---------- */
+
+function markExported() {
+  if (sess) {
+    sess.exported = true;
+    persist();
+  }
+}
+
+// Obsidian legt die Notiz mit „new“ im angegebenen Vault und Ordner an.
+function obsidianUri(md) {
+  const folder = String(S.folder || '').replace(/^\/+|\/+$/g, '');
+  const path = (folder ? folder + '/' : '') + fileNameFromMd(md).replace(/\.md$/, '');
+  return 'obsidian://new?vault=' + encodeURIComponent(S.vaultName.trim()) + '&file=' + encodeURIComponent(path) + '&content=' + encodeURIComponent(md);
+}
+
+function exportObsidian() {
+  location.href = obsidianUri(currentMd());
+  markExported();
+}
+
+async function exportShare() {
+  const md = currentMd();
+  if (!navigator.share) {
+    showBanner('Teilen geht in diesem Browser nicht. Bitte „Kopieren“ oder „Als Datei“ nehmen.', 'info');
+    return;
+  }
+  try {
+    await navigator.share({ title: fileNameFromMd(md), text: md });
+    markExported();
+  } catch (e) {
+    if (e.name !== 'AbortError') showBanner('Teilen ging nicht: ' + e.message);
+  }
+}
+
+async function exportCopy() {
+  const md = currentMd();
+  try {
+    await navigator.clipboard.writeText(md);
+  } catch {
+    const ta = $('reportMd');
+    ta.select();
+    document.execCommand('copy');
+  }
+  showBanner('Der Bericht ist in der Zwischenablage.', 'info');
+  markExported();
+}
+
+function exportDownload() {
+  const md = currentMd();
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([md], { type: 'text/markdown;charset=utf-8' }));
+  a.download = fileNameFromMd(md);
+  document.body.append(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 10000);
+  markExported();
+}
+
+/* ================= Anzeige ================= */
+
+const LABELS = {
+  idle: ['Start', 'Antippen und erzählen'],
+  speaking: ['Spricht …', 'Antippen zum Unterbrechen'],
+  listening: ['Ich höre', 'Antippen, wenn du fertig bist'],
+  working: ['Moment …', ''],
+  paused: ['Weiter', 'Antippen zum Weitersprechen'],
+  done: ['Fertig', 'Bericht unten ablegen. Antippen für einen neuen.'],
+};
+
+function renderMain(sub) {
+  const b = $('mainBtn');
+  b.className = 'main ' + state;
+  const [lbl, def] = LABELS[state] || ['', ''];
+  $('mainLbl').textContent = lbl;
+  $('mainSub').textContent = sub !== undefined ? sub : def;
+  $('btnPause').hidden = !['speaking', 'listening', 'working'].includes(state);
+  $('btnReportNow').hidden = !(sess && sess.history.length && !sess.report && state !== 'done');
+  $('btnNew').hidden = !sess;
+}
+
+function addLog(who, text) {
+  if (!sess || !text) return;
+  sess.log.push({ who, text, t: Date.now() });
+  renderLog();
+}
+
+function renderLog() {
+  const ol = $('log');
+  ol.textContent = '';
+  if (!sess) return;
+  for (const e of sess.log.slice(-60)) {
+    const li = document.createElement('li');
+    li.className = e.who;
+    const small = document.createElement('small');
+    small.textContent = (e.who === 'du' ? 'Du' : 'Assistent') + ' · ' + hhmm(e.t);
+    li.append(small, document.createTextNode(e.text));
+    ol.append(li);
+  }
+  // Nur im Verlauf scrollen, nicht die Seite: Der große Knopf muss sichtbar bleiben.
+  ol.scrollTop = ol.scrollHeight;
+}
+
+function renderReport() {
+  const box = $('reportBox');
+  if (!sess || !sess.report) {
+    box.hidden = true;
+    return;
+  }
+  const md = currentMd();
+  box.hidden = false;
+  const ta = $('reportMd');
+  if (document.activeElement !== ta && ta.value !== md) ta.value = md;
+  $('fileName').textContent = fileNameFromMd(md);
+  $('btnObsidian').hidden = !S.vaultName.trim();
+}
+
+function renderNet() {
+  const n = sess ? sess.audioQueue.length + (sess.pendingText ? 1 : 0) : 0;
+  const on = navigator.onLine;
+  const waiting = !!(sess && sess.waitingNet);
+  const el = $('net');
+  el.textContent = (!on ? 'offline' : waiting ? 'kein Netz' : 'online') + (n ? ' · ' + n + ' wartet' : '');
+  el.className = 'pill' + (on && !waiting ? '' : ' off');
+}
+
+function renderAll() {
+  renderMain();
+  renderLog();
+  renderReport();
+  renderNet();
+}
+
+function showBanner(text, kind = 'err') {
+  const b = $('banner');
+  b.textContent = text;
+  b.className = 'banner' + (kind === 'info' ? ' info' : '');
+  b.hidden = false;
+}
+function clearBanner() {
+  $('banner').hidden = true;
+}
+
+/* ---------- Einstellungen ---------- */
+
+function fillSettings() {
+  $('setKey').value = S.apiKey;
+  $('setName').value = S.userName;
+  $('setRole').value = S.userRole;
+  $('setTerms').value = S.terms;
+  $('setVault').value = S.vaultName;
+  $('setFolder').value = S.folder;
+  $('setTts').checked = !!S.tts;
+  $('setBeeps').checked = !!S.beeps;
+  $('setPauseFirst').value = S.pauseFirst;
+  $('setPauseAnswer').value = S.pauseAnswer;
+  $('setBase').value = S.baseUrl;
+  $('setStt').value = S.sttModel;
+  $('setChat').value = S.chatModel;
+  $('setWav').checked = S.audioFormat === 'wav';
+}
+
+function readSettings() {
+  const num = (id, def) => {
+    const v = parseFloat(String($(id).value).replace(',', '.'));
+    return Number.isFinite(v) ? Math.min(15, Math.max(1, v)) : def;
+  };
+  return {
+    ...S,
+    apiKey: $('setKey').value.trim(),
+    userName: $('setName').value.trim(),
+    userRole: $('setRole').value.trim(),
+    terms: $('setTerms').value,
+    vaultName: $('setVault').value.trim(),
+    folder: $('setFolder').value.trim(),
+    tts: $('setTts').checked,
+    beeps: $('setBeeps').checked,
+    pauseFirst: num('setPauseFirst', DEFAULTS.pauseFirst),
+    pauseAnswer: num('setPauseAnswer', DEFAULTS.pauseAnswer),
+    baseUrl: $('setBase').value.trim() || DEFAULTS.baseUrl,
+    sttModel: $('setStt').value.trim() || DEFAULTS.sttModel,
+    chatModel: $('setChat').value.trim() || DEFAULTS.chatModel,
+    audioFormat: $('setWav').checked ? 'wav' : 'auto',
+  };
+}
+
+function settingsMsg(text, kind = '') {
+  const m = $('settingsMsg');
+  m.textContent = text;
+  m.className = 'msg' + (kind ? ' ' + kind : '');
+}
+
+function showSettings() {
+  fillSettings();
+  settingsMsg(S.apiKey ? '' : 'Bitte zuerst den Mistral-API-Schlüssel eintragen.', S.apiKey ? '' : 'warn');
+  $('viewMain').hidden = true;
+  $('viewSettings').hidden = false;
+}
+function hideSettings() {
+  $('viewSettings').hidden = true;
+  $('viewMain').hidden = false;
+}
+
+function onSaveSettings() {
+  const n = readSettings();
+  if (!baseUrlAllowed(n.baseUrl)) {
+    settingsMsg('Diese API-Adresse ist nicht freigegeben. Erlaubt sind https://api.mistral.ai, die Adresse der App selbst und localhost.', 'err');
+    return;
+  }
+  S = n;
+  saveSettings();
+  chatOpts.reasoning = true;
+  chatOpts.json = true;
+  hideSettings();
+  renderAll();
+}
+
+async function onTestKey() {
+  const n = readSettings();
+  if (!baseUrlAllowed(n.baseUrl)) {
+    settingsMsg('Diese API-Adresse ist nicht freigegeben.', 'err');
+    return;
+  }
+  settingsMsg('Prüfe …');
+  try {
+    const data = await apiJson('/models', { method: 'GET' }, 20000, n);
+    const ids = new Set();
+    for (const m of (data && data.data) || []) {
+      ids.add(m.id);
+      for (const a of m.aliases || []) ids.add(a);
+    }
+    const missing = ids.size ? [n.sttModel, n.chatModel].filter((m) => !ids.has(m)) : [];
+    settingsMsg(
+      'Der Schlüssel gilt.' + (missing.length ? ' Nicht in der Modellliste: ' + missing.join(', ') + '.' : ' Beide Modelle sind verfügbar.') + ' Speichern nicht vergessen.',
+      missing.length ? 'warn' : 'ok'
+    );
+  } catch (e) {
+    const t = {
+      auth: 'Der Schlüssel gilt nicht (abgelaufen, gelöscht oder falsch kopiert).',
+      limit: 'Der Schlüssel gilt, aber Mistral lehnt ab: Limit erreicht oder Tarif ohne API.',
+      offline: 'Mistral ist nicht erreichbar.',
+    };
+    settingsMsg((t[e.kind] || 'Fehler.') + ' (' + (e.status ? e.status + ' ' : '') + e.message + ')', 'err');
+  }
+}
+
+async function onMicTest() {
+  try {
+    const s = await navigator.mediaDevices.getUserMedia({ audio: true });
+    s.getTracks().forEach((t) => t.stop());
+    settingsMsg('Das Mikrofon ist freigegeben.', 'ok');
+  } catch (e) {
+    settingsMsg('Kein Zugriff aufs Mikrofon: ' + (e.message || e.name), 'err');
+  }
+}
+
+async function onWipe() {
+  if (!confirm('Schlüssel, Einstellungen und den laufenden Bericht auf diesem Gerät löschen?')) return;
+  ++flow;
+  stopSpeaking();
+  if (rec) rec.stop('cancel');
+  localStorage.removeItem(SETTINGS_KEY);
+  try {
+    (await db()).close();
+  } catch {
+    /* egal */
+  }
+  await new Promise((resolve) => {
+    const r = indexedDB.deleteDatabase('besuchsbericht');
+    r.onsuccess = r.onerror = r.onblocked = () => resolve();
+  });
+  location.reload();
+}
+
+/* ================= Start ================= */
+
+let mdSaveTimer = null;
+
+function bindUI() {
+  $('mainBtn').addEventListener('click', onMain);
+  $('btnPause').addEventListener('click', onPause);
+  $('btnReportNow').addEventListener('click', onReportNow);
+  $('btnNew').addEventListener('click', confirmNew);
+  $('btnSettings').addEventListener('click', showSettings);
+  $('btnSaveSettings').addEventListener('click', onSaveSettings);
+  $('btnCloseSettings').addEventListener('click', hideSettings);
+  $('btnTestKey').addEventListener('click', onTestKey);
+  $('btnDeleteKey').addEventListener('click', () => {
+    S.apiKey = '';
+    saveSettings();
+    $('setKey').value = '';
+    settingsMsg('Der Schlüssel ist gelöscht.', 'ok');
+  });
+  $('btnMic').addEventListener('click', onMicTest);
+  $('btnWipe').addEventListener('click', onWipe);
+  $('btnObsidian').addEventListener('click', exportObsidian);
+  $('btnShare').addEventListener('click', exportShare);
+  $('btnCopy').addEventListener('click', exportCopy);
+  $('btnDownload').addEventListener('click', exportDownload);
+  $('typeForm').addEventListener('submit', (e) => {
+    e.preventDefault();
+    const text = $('typeIn').value.trim();
+    if (!text) return;
+    $('typeIn').value = '';
+    sendText(text);
+  });
+  $('reportMd').addEventListener('input', () => {
+    if (!sess) return;
+    sess.md = $('reportMd').value;
+    sess.mdEdited = true;
+    $('fileName').textContent = fileNameFromMd(sess.md);
+    clearTimeout(mdSaveTimer);
+    mdSaveTimer = setTimeout(persist, 600);
+  });
+  window.addEventListener('online', () => {
+    renderNet();
+    tryResume();
+  });
+  window.addEventListener('offline', renderNet);
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible' && active) keepAwake(true);
+  });
+}
+
+function registerSW() {
+  const local = location.hostname === 'localhost' || location.hostname === '127.0.0.1';
+  if ('serviceWorker' in navigator && (location.protocol === 'https:' || local)) {
+    navigator.serviceWorker.register('sw.js').catch((e) => console.warn('Service Worker:', e));
+  }
+}
+
+async function init() {
+  $('version').textContent = APP_VERSION;
+  bindUI();
+  if ('speechSynthesis' in window) {
+    pickVoice();
+    speechSynthesis.onvoiceschanged = pickVoice;
+  }
+  registerSW();
+  try {
+    sess = (await kvGet('session')) || null;
+  } catch (e) {
+    console.warn('Gespeicherter Bericht nicht lesbar', e);
+    sess = null;
+  }
+  await cleanupAudio();
+  renderAll();
+  if (sess && sess.phase === 'fertig') setState('done');
+  else if (sess) setState('paused', 'Offener Bericht vom ' + when(sess.started) + '. Antippen zum Weitermachen.');
+  else setState('idle');
+  if (!S.apiKey) showSettings();
+  if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
+}
+
+init();

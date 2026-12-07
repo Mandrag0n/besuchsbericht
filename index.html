@@ -1,0 +1,159 @@
+<!doctype html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; media-src 'self' blob:; connect-src 'self' https://api.mistral.ai http://localhost:* http://127.0.0.1:*; manifest-src 'self'; worker-src 'self'; base-uri 'none'; form-action 'none'; object-src 'none'">
+<meta name="referrer" content="no-referrer">
+<meta name="theme-color" content="#0f172a">
+<title>Besuchsbericht</title>
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="icon-192.png">
+<style>
+  :root { color-scheme: dark; --bg:#0f172a; --panel:#1e293b; --line:#334155; --text:#e2e8f0; --muted:#94a3b8; --accent:#fbbf24; --ok:#22c55e; --lvl:0; }
+  * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
+  html, body { margin: 0; background: var(--bg); color: var(--text); font: 16px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+  body { min-height: 100dvh; padding: env(safe-area-inset-top) 0 env(safe-area-inset-bottom); }
+  header { display: flex; align-items: center; gap: .6rem; padding: .6rem 1rem; border-bottom: 1px solid var(--line); }
+  header h1 { font-size: 1.1rem; margin: 0; flex: 1; }
+  .pill { font-size: .8rem; padding: .15rem .6rem; border-radius: 999px; background: #14532d; color: #bbf7d0; white-space: nowrap; }
+  .pill.off { background: #7c2d12; color: #fed7aa; }
+  button { font: inherit; color: inherit; background: var(--line); border: 0; border-radius: .6rem; padding: .6rem 1rem; min-height: 44px; cursor: pointer; }
+  button:active { filter: brightness(1.25); }
+  button.icon { background: transparent; font-size: 1.5rem; padding: .2rem .6rem; }
+  button.primary { background: #b45309; }
+  button.danger { background: #7f1d1d; }
+  main, .settings { max-width: 42rem; margin: 0 auto; padding: 1rem; }
+  main { display: flex; flex-direction: column; gap: 1rem; }
+  .main { position: relative; align-self: center; width: min(72vw, 16rem); aspect-ratio: 1; border-radius: 50%; background: var(--panel); border: 3px solid #475569; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: .35rem; padding: 1rem; }
+  .main .lbl { font-size: 1.6rem; font-weight: 600; }
+  .main .sub { font-size: .85rem; color: var(--muted); text-align: center; }
+  .main .ring { position: absolute; inset: -4px; border-radius: 50%; border: 6px solid var(--accent); opacity: 0; transform: scale(calc(1 + var(--lvl) * .14)); transition: transform .08s linear, opacity .2s; pointer-events: none; }
+  .main.listening { border-color: var(--accent); }
+  .main.listening .ring { opacity: .85; }
+  .main.speaking { border-color: #60a5fa; }
+  .main.working { border-color: #a78bfa; }
+  .main.done { border-color: var(--ok); }
+  .row { display: flex; gap: .5rem; justify-content: center; flex-wrap: wrap; }
+  .row.left { justify-content: flex-start; margin-top: .5rem; }
+  .banner { background: #7f1d1d; color: #fee2e2; padding: .7rem 1rem; border-radius: .6rem; white-space: pre-wrap; }
+  .banner.info { background: #1e3a8a; color: #dbeafe; }
+  .log { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: .5rem; max-height: 38vh; overflow-y: auto; overscroll-behavior: contain; }
+  .log:empty { display: none; }
+  .log li { padding: .5rem .8rem; border-radius: .8rem; max-width: 90%; white-space: pre-wrap; overflow-wrap: anywhere; }
+  .log li.du { align-self: flex-end; background: #1e3a8a; }
+  .log li.app { align-self: flex-start; background: var(--panel); }
+  .log li small { display: block; color: var(--muted); font-size: .75rem; }
+  form.type { display: flex; gap: .5rem; }
+  input, textarea { font: inherit; color: inherit; background: #0b1222; border: 1px solid #475569; border-radius: .5rem; padding: .55rem .7rem; width: 100%; }
+  input[type=checkbox] { width: auto; margin-right: .5rem; }
+  textarea#reportMd { min-height: 24rem; font: .85rem/1.4 ui-monospace, "Cascadia Mono", Consolas, monospace; }
+  #reportBox h2 { font-size: 1.1rem; margin: 0 0 .5rem; }
+  #reportBox h2 small { color: var(--muted); font-weight: 400; font-size: .8rem; overflow-wrap: anywhere; }
+  .hint { color: var(--muted); font-size: .85rem; margin: .4rem 0; }
+  .settings h2 { margin-top: 0; }
+  .settings label { display: block; margin: .9rem 0 .3rem; font-weight: 600; }
+  .settings label.check { font-weight: 400; display: flex; align-items: center; }
+  .settings fieldset { border: 0; padding: 0; margin: .8rem 0 0; }
+  .settings details { margin-top: 1rem; border-top: 1px solid var(--line); padding-top: .6rem; }
+  .settings summary { cursor: pointer; font-weight: 600; }
+  .msg { min-height: 1.4em; }
+  .msg.ok { color: #86efac; } .msg.warn { color: #fdba74; } .msg.err { color: #fca5a5; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Besuchsbericht</h1>
+  <span id="net" class="pill">online</span>
+  <button id="btnSettings" class="icon" type="button" aria-label="Einstellungen">⚙</button>
+</header>
+
+<main id="viewMain">
+  <div id="banner" class="banner" role="alert" hidden></div>
+  <button id="mainBtn" class="main idle" type="button">
+    <span class="ring"></span>
+    <span id="mainLbl" class="lbl">Start</span>
+    <span id="mainSub" class="sub">Antippen und erzählen</span>
+  </button>
+  <div class="row">
+    <button id="btnPause" type="button" hidden>Pause</button>
+    <button id="btnReportNow" type="button" hidden>Bericht jetzt erstellen</button>
+    <button id="btnNew" type="button" hidden>Neuer Bericht</button>
+  </div>
+  <ol id="log" class="log" aria-live="polite"></ol>
+  <form id="typeForm" class="type" autocomplete="off">
+    <input id="typeIn" placeholder="Tippen statt sprechen" aria-label="Text statt Sprache">
+    <button type="submit">Senden</button>
+  </form>
+  <section id="reportBox" hidden>
+    <h2>Bericht <small id="fileName"></small></h2>
+    <textarea id="reportMd" spellcheck="false" aria-label="Bericht als Markdown"></textarea>
+    <div class="row left">
+      <button id="btnObsidian" type="button">In Obsidian anlegen</button>
+      <button id="btnShare" type="button">Teilen</button>
+      <button id="btnCopy" type="button">Kopieren</button>
+      <button id="btnDownload" type="button">Als Datei</button>
+    </div>
+    <p class="hint">Der Bericht ist ein Entwurf (<code>status: draft</code>) und kommt so nicht ins RAG. Nach dem Prüfen in Obsidian auf <code>aktiv</code> setzen.</p>
+  </section>
+</main>
+
+<section id="viewSettings" class="settings" hidden>
+  <h2>Einstellungen</h2>
+  <p class="hint">Alles hier bleibt nur in diesem Browser auf diesem Gerät.</p>
+
+  <label for="setKey">Mistral-API-Schlüssel</label>
+  <input id="setKey" type="password" autocomplete="off" spellcheck="false">
+  <div class="row left">
+    <button id="btnTestKey" type="button">Schlüssel prüfen</button>
+    <button id="btnDeleteKey" type="button">Schlüssel löschen</button>
+  </div>
+
+  <label for="setName">Dein Name</label>
+  <input id="setName" autocomplete="off" placeholder="Vorname Nachname">
+  <label for="setRole">Rolle und Umfeld</label>
+  <input id="setRole" autocomplete="off" placeholder="z. B. Vertrieb bei …, Branchen …">
+  <label for="setTerms">Begriffe für die Spracherkennung</label>
+  <textarea id="setTerms" rows="6" spellcheck="false" placeholder="Eine Zeile pro Firma, Person, Produkt oder Fachbegriff"></textarea>
+  <p class="hint">Hilft bei Namen und Fachbegriffen. Genutzt werden die ersten 100 Zeilen.</p>
+
+  <label for="setVault">Name des Obsidian-Vaults</label>
+  <input id="setVault" autocomplete="off" spellcheck="false">
+  <label for="setFolder">Ordner für die Berichte</label>
+  <input id="setFolder" autocomplete="off" spellcheck="false">
+
+  <fieldset>
+    <label class="check"><input id="setTts" type="checkbox">Antworten vorlesen</label>
+    <label class="check"><input id="setBeeps" type="checkbox">Signaltöne</label>
+  </fieldset>
+
+  <details>
+    <summary>Erweitert</summary>
+    <label for="setPauseFirst">Pause bis zum Ende der ersten Erzählung (Sekunden)</label>
+    <input id="setPauseFirst" type="number" min="1" max="15" step="0.5">
+    <label for="setPauseAnswer">Pause bis zum Ende einer Antwort (Sekunden)</label>
+    <input id="setPauseAnswer" type="number" min="1" max="15" step="0.5">
+    <label for="setBase">API-Adresse</label>
+    <input id="setBase" autocomplete="off" spellcheck="false">
+    <label for="setStt">Modell für die Spracherkennung</label>
+    <input id="setStt" autocomplete="off" spellcheck="false">
+    <label for="setChat">Modell für den Dialog</label>
+    <input id="setChat" autocomplete="off" spellcheck="false">
+    <label class="check"><input id="setWav" type="checkbox">Aufnahmen als WAV schicken</label>
+    <div class="row left"><button id="btnMic" type="button">Mikrofon freigeben</button></div>
+    <div class="row left"><button id="btnWipe" type="button" class="danger">Alle Daten auf diesem Gerät löschen</button></div>
+  </details>
+
+  <p id="settingsMsg" class="msg" role="status"></p>
+  <div class="row">
+    <button id="btnSaveSettings" class="primary" type="button">Speichern</button>
+    <button id="btnCloseSettings" type="button">Zurück</button>
+  </div>
+  <p class="hint">Version <span id="version"></span></p>
+</section>
+
+<script src="app.js"></script>
+</body>
+</html>
