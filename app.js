@@ -1,16 +1,19 @@
-/* Besuchsbericht-PWA v2 (Dezember 2026)
+/* Besuchsbericht-PWA v2.2 (Dezember 2026)
  *
- * Sprachdialog nach dem Kundentermin. Alles läuft über die Mistral-API:
+ * Sprachdialog für Besuchsbericht, Telefonnotiz, allgemeine Notiz und Rechercheauftrag. Alles läuft über die Mistral-API:
  *   Spracherkennung  POST <API-Adresse>/audio/transcriptions  (Voxtral)
  *   Dialog           POST <API-Adresse>/chat/completions      (Mistral Small)
  *   Vorlesen         Sprachsynthese des Geräts
  *
+ * Telefonnummer und Koordinaten gehen nicht an Mistral, die App setzt sie erst am Gerät in die Notiz ein.
+ *
  * API-Schlüssel, Einstellungen und der laufende Bericht bleiben im Browser des Geräts
- * (localStorage und IndexedDB). Aufnahmen werden gelöscht, sobald sie umgeschrieben sind.
+ * (localStorage und IndexedDB). Aufnahmen werden gelöscht, sobald sie umgeschrieben sind. Was sich nicht
+ * umschreiben lässt, bleibt am Gerät, bis es gesichert, gelöscht oder der Bericht verworfen wird.
  */
 'use strict';
 
-const APP_VERSION = '2.0.0';
+const APP_VERSION = '2.2.0';
 const $ = (id) => document.getElementById(id);
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -19,13 +22,17 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const DEFAULTS = Object.freeze({
   apiKey: '',
   baseUrl: 'https://api.mistral.ai/v1',
-  sttModel: 'voxtral-mini-transcribe-3',
-  chatModel: 'mistral-small-latest',
+  // Feste Fassungen statt „latest“: Mit einem Preview-Modell (Voxtral 3 und 3.1) darf Mistral die Daten zum Training verwenden.
+  sttModel: 'voxtral-mini-2602', // Voxtral 2, laut Mistral bis 30.04.2027
+  chatModel: 'mistral-small-2603',
   userName: '',
   userRole: '',
   terms: '',
   vaultName: '',
   folder: '04-Besuchsberichte',
+  folderTel: '01-CRM/Telefonate',
+  folderNotiz: '00-Inbox',
+  folderRecherche: '00-Inbox/Rechercheauftraege',
   pauseFirst: 4,
   pauseAnswer: 2.5,
   tts: true,
@@ -34,9 +41,19 @@ const DEFAULTS = Object.freeze({
 });
 const SETTINGS_KEY = 'bb2.settings';
 
+// Gespeicherte Einstellungen enthalten auch die Modellnamen. Deshalb reicht ein neuer Standard allein nicht:
+// Die beiden Standardmodelle bis Version 2.0 werden einmal ersetzt, selbst gewählte bleiben.
+function migrateSettings(s) {
+  if (s.fassung === 2) return s;
+  if (s.sttModel === 'voxtral-mini-transcribe-3') s.sttModel = DEFAULTS.sttModel;
+  if (s.chatModel === 'mistral-small-latest') s.chatModel = DEFAULTS.chatModel;
+  s.fassung = 2;
+  return s;
+}
+
 function loadSettings() {
   try {
-    return { ...DEFAULTS, ...JSON.parse(localStorage.getItem(SETTINGS_KEY) || '{}') };
+    return { ...DEFAULTS, ...migrateSettings(JSON.parse(localStorage.getItem(SETTINGS_KEY) || '{}')) };
   } catch {
     return { ...DEFAULTS };
   }
@@ -97,17 +114,34 @@ const kvSet = (k, v) => kv('readwrite', (s) => s.put(v, k));
 const kvDel = (k) => kv('readwrite', (s) => s.delete(k));
 const kvKeys = () => kv('readonly', (s) => s.getAllKeys());
 
+/* ================= Notizarten ================= */
+
+// nom, akk, dat und neu stehen in Ansagen und Meldungen. Im JSON von Mistral heißt das Feld bei allen Arten „bericht“.
+const ARTEN = Object.freeze({
+  besuchsbericht: { name: 'Besuchsbericht', nom: 'der Bericht', akk: 'den Bericht', dat: 'im Bericht', pron: 'er', pronAkk: 'ihn', neu: 'Neuer Bericht', folder: 'folder', start: 'Erzähl mir vom Besuch. Ich höre zu.' },
+  telefonnotiz: { name: 'Telefonnotiz', nom: 'die Telefonnotiz', akk: 'die Telefonnotiz', dat: 'in der Telefonnotiz', pron: 'sie', pronAkk: 'sie', neu: 'Neue Notiz', folder: 'folderTel', start: 'Erzähl mir vom Telefonat. Ich höre zu.' },
+  notiz: { name: 'Notiz', nom: 'die Notiz', akk: 'die Notiz', dat: 'in der Notiz', pron: 'sie', pronAkk: 'sie', neu: 'Neue Notiz', folder: 'folderNotiz', start: 'Was soll ich notieren?' },
+  recherche: { name: 'Rechercheauftrag', nom: 'der Rechercheauftrag', akk: 'den Rechercheauftrag', dat: 'im Rechercheauftrag', pron: 'er', pronAkk: 'ihn', neu: 'Neuer Auftrag', folder: 'folderRecherche', start: 'Was hast du gesehen, und was soll geklärt werden?' },
+});
+const artOf = (s = sess) => ARTEN[(s && s.art) || 'besuchsbericht'] || ARTEN.besuchsbericht;
+const cap = (t) => t.charAt(0).toUpperCase() + t.slice(1);
+
 /* ================= Laufender Bericht ================= */
 
 let sess = null;
 
-function newSession() {
+function newSession(art = 'besuchsbericht', extra = {}) {
   return {
     id: Date.now().toString(36),
-    started: new Date().toISOString(),
+    art,
+    started: new Date(extra.t || Date.now()).toISOString(),
+    call: extra.call || null, // Telefonnotiz: { nr, name, richtung, beginn, dauer }
+    fix: extra.fix || null, // Rechercheauftrag: { lat, lon, acc, speed, heading, t, dt }
+    fixErr: extra.fixErr || '',
     history: [], // Nachrichten an Mistral (ohne Systemprompt)
     pendingText: '', // umgeschriebener Text, der noch nicht beantwortet ist
     audioQueue: [], // Schlüssel der Aufnahmen, die noch umgeschrieben werden müssen
+    aside: [], // Aufnahmen ohne brauchbares Ergebnis: { key, t, why }
     phase: 'erzaehlung', // erzaehlung | antwort | bericht | fertig
     report: null,
     reportAt: null,
@@ -115,7 +149,7 @@ function newSession() {
     mdEdited: false,
     lastQuestion: '',
     log: [],
-    exported: false,
+    exported: '', // zuletzt gewählter Weg der Ablage; ob sie geklappt hat, weiß die App nicht
     waitingNet: false,
     offlineNoted: false,
     nudged: false,
@@ -140,7 +174,7 @@ async function enqueueAudio(blob) {
 
 async function discardSession() {
   if (sess) {
-    for (const k of sess.audioQueue) await kvDel(k).catch(() => {});
+    for (const k of [...sess.audioQueue, ...sess.aside.map((a) => a.key)]) await kvDel(k).catch(() => {});
   }
   sess = null;
   await persistChain;
@@ -150,7 +184,7 @@ async function discardSession() {
 // Aufnahmen, die zu keinem Bericht mehr gehören (etwa nach einem Absturz), entfernen.
 async function cleanupAudio() {
   try {
-    const keep = new Set(sess ? sess.audioQueue : []);
+    const keep = new Set(sess ? [...sess.audioQueue, ...sess.aside.map((a) => a.key)] : []);
     for (const k of await kvKeys()) {
       if (String(k).startsWith('audio:') && !keep.has(k)) await kvDel(k);
     }
@@ -158,6 +192,153 @@ async function cleanupAudio() {
     console.warn('Aufräumen fehlgeschlagen', e);
   }
 }
+
+/* ================= Start von außen: Anrufdaten und App-Verknüpfungen ================= */
+
+// Tasker und die Verknüpfungen am App-Symbol öffnen die App mit einer Raute, etwa
+//   #telefonnotiz?nr=%2B43316123456&name=Max%20Mustermann&richtung=ein&beginn=1798027200&dauer=420
+// Was hinter der Raute steht, schickt der Browser nicht an den Server, der die App ausliefert.
+// Die Werte sind fremde Eingaben: Sie werden gekürzt und geprüft und starten nichts von selbst.
+function parseIntent(hash, now = Date.now()) {
+  const m = /^#(besuchsbericht|telefonnotiz|notiz|recherche)(?:\?(.*))?$/.exec(hash || '');
+  if (!m) return null;
+  const it = { art: m[1], t: now };
+  if (it.art !== 'telefonnotiz' || !m[2]) return it;
+  let q;
+  try {
+    q = new URLSearchParams(m[2].replace(/\+/g, '%2B')); // ein nacktes „+“ gehört zur Nummer
+  } catch {
+    return it;
+  }
+  const val = (k, max) => {
+    // eslint-disable-next-line no-control-regex
+    const v = String(q.get(k) || '').replace(/[\u0000-\u001f"„“<>{}[\]|]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, max);
+    return /^%[A-Za-z]/.test(v) ? '' : v; // von Tasker nicht ersetzte Variable
+  };
+  const nr = val('nr', 30).replace(/[^+0-9 ()/-]/g, '').trim();
+  let name = val('name', 80);
+  if (name === '?' || /^[+0-9 ()/-]+$/.test(name)) name = ''; // unbekannt: Tasker setzt „?“ oder die Nummer
+  let beginn = Number(val('beginn', 15)) || 0;
+  if (beginn && beginn < 1e11) beginn *= 1000; // Sekunden
+  if (beginn > now + 60000 || beginn < now - 7 * 86400000) beginn = 0;
+  const d = val('dauer', 10);
+  const dauer = /^\d+$/.test(d) && Number(d) <= 86400 ? Number(d) : null;
+  const richtung = { ein: 'eingehend', aus: 'ausgehend' }[val('richtung', 5)] || '';
+  if (nr || name || beginn || richtung) it.call = { nr: nr === '0' ? 'unterdrückt' : nr, name, richtung, beginn: beginn || null, dauer };
+  return it;
+}
+
+let vorgemerkt = []; // wartet, bis der laufende Bericht abgelegt ist
+
+const saveVorgemerkt = () => kvSet('vorgemerkt', vorgemerkt).catch((e) => console.warn('Vormerken fehlgeschlagen', e));
+
+async function vormerken(it) {
+  vorgemerkt.push(it);
+  await saveVorgemerkt();
+  if (it.art === 'recherche') captureFix(it, saveVorgemerkt);
+  showBanner(ARTEN[it.art].name + ' vorgemerkt (' + hhmm(it.t) + ' Uhr). Kommt dran, sobald ' + artOf().nom + ' abgelegt ist.', 'info');
+  renderKinds();
+}
+
+async function takeIntent() {
+  const it = parseIntent(location.hash);
+  if (!it) return;
+  history.replaceState(null, '', location.pathname + location.search);
+  if (sess && !(await dropIfEmpty())) return vormerken(it);
+  return openArt(it);
+}
+
+// Eine gerade erst geöffnete Notiz ohne Inhalt darf ohne Nachfrage weichen.
+async function dropIfEmpty() {
+  if (!sess || sess.log.length || sess.audioQueue.length || sess.aside.length || sess.pendingText || sess.call || sess.fix || state === 'listening' || state === 'speaking') return !sess;
+  await discardSession();
+  return true;
+}
+
+// Legt die Notiz an, ohne schon aufzunehmen: Ohne Antippen gibt Chrome weder Ton noch Mikrofon frei.
+async function openArt(it) {
+  sess = newSession(it.art, it);
+  await persist();
+  if (it.art === 'recherche' && !it.fix) {
+    // Eine ältere Vormerkung darf nicht still den heutigen Standort bekommen.
+    if (Date.now() - it.t < 60000) startFix();
+    else sess.fixErr = it.fixErr || 'Beim Vormerken gab es keinen Standort.';
+  }
+  setState('paused');
+  renderAll();
+}
+
+/* ================= Standort ================= */
+
+// Beim Vorbeifahren zählt der Moment des Antippens. Gewählt wird deshalb nicht einfach die genaueste Messung,
+// sondern die mit dem kleinsten Fehler aus Messgenauigkeit und seither gefahrener Strecke.
+function captureFix(target, onChange) {
+  target.fixErr = '';
+  if (!navigator.geolocation) {
+    target.fixErr = 'Dieser Browser liefert keinen Standort.';
+    onChange();
+    return;
+  }
+  const t0 = target.started ? Date.parse(target.started) : target.t; // Moment des Antippens, nicht der Messung
+  let best = Infinity;
+  let id = null;
+  let timer = null;
+  const stop = () => {
+    navigator.geolocation.clearWatch(id);
+    clearTimeout(timer);
+  };
+  id = navigator.geolocation.watchPosition(
+    (p) => {
+      const c = p.coords;
+      const dt = (p.timestamp - t0) / 1000;
+      const err = c.accuracy + (c.speed || 0) * Math.abs(dt);
+      if (err < best) {
+        best = err;
+        target.fix = {
+          lat: +c.latitude.toFixed(6),
+          lon: +c.longitude.toFixed(6),
+          acc: Math.round(c.accuracy),
+          speed: Number.isFinite(c.speed) ? c.speed : null,
+          heading: Number.isFinite(c.heading) ? c.heading : null,
+          t: p.timestamp,
+          dt: Math.round(dt),
+        };
+        target.fixErr = '';
+        onChange();
+      }
+      if (c.accuracy <= 30) stop();
+    },
+    (e) => {
+      if (target.fix) return;
+      target.fixErr = e.code === 1 ? 'Kein Zugriff auf den Standort. Bitte in Chrome für diese Seite erlauben.' : 'Der Standort ließ sich nicht bestimmen.';
+      if (e.code === 1) stop();
+      onChange();
+    },
+    { enableHighAccuracy: true, maximumAge: 3000, timeout: 30000 }
+  );
+  timer = setTimeout(() => {
+    stop();
+    if (!target.fix && !target.fixErr) {
+      target.fixErr = 'Der Standort ließ sich nicht bestimmen.';
+      onChange();
+    }
+  }, 45000);
+}
+
+function startFix() {
+  const s = sess;
+  captureFix(s, () => {
+    if (sess !== s) return;
+    if (!s.mdEdited) s.md = null;
+    persist();
+    renderFix();
+    renderReport();
+  });
+  renderFix();
+}
+
+const RICHTUNGEN = ['Nord', 'Nordost', 'Ost', 'Südost', 'Süd', 'Südwest', 'West', 'Nordwest'];
+const kompass = (deg) => RICHTUNGEN[Math.round((((deg % 360) + 360) % 360) / 45) % 8];
 
 /* ================= Ton: Signaltöne, Vorlesen, Bildschirm ================= */
 
@@ -574,7 +755,7 @@ function classify(status, msg) {
   else if (status === 429) kind = 'rate';
   else if (status >= 500) kind = 'server';
   else if (/too_long|too long|context window|maximum context/i.test(m)) kind = 'too_long';
-  else if (/reasoning|response_format/i.test(m)) kind = 'param';
+  else if (/reasoning|response_format|context_bias/i.test(m)) kind = 'param';
   else if (/model/i.test(m) && /invalid|not found|does not exist|unknown|no access|not available/i.test(m)) kind = 'model';
   else if (/format|codec|decod|unsupported|file type|mime|corrupt|could not (read|process)|audio file/i.test(m)) kind = 'format';
   return new ApiError(kind, m, status);
@@ -639,12 +820,20 @@ async function transcribe(blob, question) {
   let bias = biasEntries(question);
   for (let attempt = 0; ; attempt++) {
     try {
-      return await sttRequest(file, bias);
-    } catch (e) {
-      if (e.kind === 'format' && !/wav/.test(file.type)) {
-        file = await toWav(blob);
-        S.audioFormat = 'wav'; // gilt ab jetzt für alle Aufnahmen
+      const text = await sttRequest(file, bias);
+      if (/wav/.test(file.type) && S.audioFormat !== 'wav') {
+        S.audioFormat = 'wav'; // hat geholfen, gilt ab jetzt für alle Aufnahmen
         saveSettings();
+      }
+      return text;
+    } catch (e) {
+      if (e.kind === 'param' && bias.length) {
+        // Mehrteilige Begriffe werden abgelehnt: einzelne Wörter schicken, notfalls gar keine.
+        bias = bias.some((b) => /[\s,]/.test(b)) ? [...new Set(bias.join(' ').split(/[\s,]+/).filter(Boolean))].slice(0, 100) : [];
+        continue;
+      }
+      if ((e.kind === 'format' || (e.kind === 'bad' && [400, 415, 422].includes(e.status))) && !/wav/.test(file.type)) {
+        file = await toWav(blob);
         continue;
       }
       if (e.kind === 'too_long' && bias.length) {
@@ -732,28 +921,17 @@ function parseReply(text) {
 
 /* ================= Anweisung an Mistral ================= */
 
-function systemPrompt(now = new Date()) {
-  const heute = new Intl.DateTimeFormat('de-AT', { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' }).format(now);
-  const zeit = new Intl.DateTimeFormat('de-AT', { hour: '2-digit', minute: '2-digit' }).format(now);
-  const name = S.userName.trim();
-  const rolle = S.userRole.trim();
-  const terms = termList();
-  const wer = name ? `Du sprichst mit ${name}${rolle ? ` (${rolle})` : ''}.` : rolle ? `Du sprichst mit einer Person aus diesem Umfeld: ${rolle}.` : '';
-  return `Du bist ein Assistent für Besuchsberichte. ${wer} Dein Gegenüber sitzt nach einem Kundentermin im Auto und erzählt dir davon. Du bekommst den Text aus einer Spracherkennung, deine Antworten werden vorgelesen. Lesen und tippen geht während der Fahrt nicht.
-
-Heute ist ${heute} (${isoDate(now)}), ${zeit} Uhr.
-
-AUFGABE
-Mach aus der Erzählung einen vollständigen Besuchsbericht. Frag kurz nach, wo etwas Wichtiges fehlt oder unklar ist.
-
-ABLAUF
-1. Zuerst wird frei erzählt. Nimm alles auf, was darin steckt.
+const ANWEISUNG = {
+  besuchsbericht: {
+    fuer: 'Besuchsberichte',
+    lage: 'Dein Gegenüber sitzt nach einem Kundentermin im Auto und erzählt dir davon.',
+    aufgabe: 'Mach aus der Erzählung einen vollständigen Besuchsbericht. Frag kurz nach, wo etwas Wichtiges fehlt oder unklar ist.',
+    ablauf: `1. Zuerst wird frei erzählt. Nimm alles auf, was darin steckt.
 2. Dann fragst du nach fehlenden oder unklaren Pflichtangaben, höchstens zwei pro Runde, in einem kurzen Satz.
 3. Sind die Pflichtangaben vollständig, fragst du einmal, ob es noch technische Details, offene Fragen oder eine interne Einschätzung gibt.
 4. Danach erstellst du den Bericht. Das tust du auch sofort, wenn es heißt, dass es reicht, etwa „fertig“, „passt so“ oder „erstell den Bericht“. Dann nimmst du, was du hast.
-5. Nach dem Bericht: Soll etwas geändert oder ergänzt werden, lieferst du den ganzen Bericht neu. Heißt es, dass es passt, ist das Gespräch abgeschlossen.
-
-PFLICHTANGABEN
+5. Nach dem Bericht: Soll etwas geändert oder ergänzt werden, lieferst du den ganzen Bericht neu. Heißt es, dass es passt, ist das Gespräch abgeschlossen.`,
+    felder: `PFLICHTANGABEN
 - firma: die besuchte Firma
 - kontakte: die Gesprächspartner, mit Funktion, wenn sie genannt wird
 - besprechungspunkte: worüber gesprochen wurde
@@ -761,10 +939,106 @@ PFLICHTANGABEN
 - naechste_schritte: was als Nächstes passiert, wer es macht und bis wann
 
 WEITERE ANGABEN, nur wenn sie vorkommen
-datum (wenn der Termin nicht heute war), ort, dauer, technische_details, offene_fragen, einschaetzung (interne Einschätzung, nicht für den Kunden)
+datum (wenn der Termin nicht heute war), ort, dauer, technische_details, offene_fragen, einschaetzung (interne Einschätzung, nicht für den Kunden)`,
+    frage: 'Mit wem hast du gesprochen, und was ist als Nächstes zu tun?',
+    aufbau: `{"firma": "", "kontakte": [{"name": "", "funktion": ""}], "datum": "JJJJ-MM-TT", "ort": "", "dauer": "", "besprechungspunkte": [""], "ergebnisse": [""], "technische_details": [""], "naechste_schritte": [{"aktion": "", "verantwortlich": "", "bis": ""}], "offene_fragen": [""], "einschaetzung": ""}
+datum ist der Tag des Termins.`,
+    kurz: 'nennst du die Firma und das Wichtigste in einem Satz und fragst, ob etwas geändert werden soll',
+  },
+  telefonnotiz: {
+    fuer: 'Telefonnotizen',
+    lage: 'Dein Gegenüber hat gerade telefoniert und erzählt dir davon, oft im Auto.',
+    aufgabe: 'Mach aus der Erzählung eine knappe Telefonnotiz.',
+    ablauf: `1. Zuerst wird frei erzählt. Nimm alles auf, was darin steckt.
+2. Fehlen Gesprächspartner, Firma oder Inhalt, fragst du genau einmal nach, in einem kurzen Satz. Sonst fragst du nicht.
+3. Danach erstellst du die Telefonnotiz, auch wenn noch etwas fehlt. Heißt es „fertig“ oder „passt so“, tust du das sofort.
+4. Danach: Soll etwas geändert oder ergänzt werden, lieferst du die ganze Notiz neu. Heißt es, dass es passt, ist das Gespräch abgeschlossen.`,
+    felder: `PFLICHTANGABEN
+- kontakt: mit wem telefoniert wurde, mit Funktion, wenn sie genannt wird
+- firma: die Firma dieser Person
+- inhalt: worum es ging
+
+WEITERE ANGABEN, nur wenn sie vorkommen
+ergebnisse, naechste_schritte (was, wer, bis wann), offene_fragen, projekte (Namen von Projekten), richtung (eingehend oder ausgehend), datum und uhrzeit (wenn das Gespräch nicht gerade eben war), dauer`,
+    frage: 'Von welcher Firma war der Anrufer?',
+    aufbau: `{"kontakt": {"name": "", "funktion": ""}, "firma": "", "projekte": [""], "richtung": "", "datum": "JJJJ-MM-TT", "uhrzeit": "HH:MM", "dauer": "", "inhalt": [""], "ergebnisse": [""], "naechste_schritte": [{"aktion": "", "verantwortlich": "", "bis": ""}], "offene_fragen": [""]}`,
+    kurz: 'nennst du Gesprächspartner und das Wichtigste in einem Satz und fragst, ob es passt',
+  },
+  notiz: {
+    fuer: 'Notizen',
+    lage: 'Dein Gegenüber ist unterwegs und diktiert dir eine Notiz.',
+    aufgabe: 'Mach aus dem Diktat eine geordnete Notiz. Das Thema ist frei.',
+    ablauf: `1. Du erstellst die Notiz sofort nach dem ersten Diktat. Rückfragen stellst du nur, wenn das Diktat ohne Antwort nicht verständlich ist.
+2. Danach: Soll etwas geändert oder ergänzt werden, lieferst du die ganze Notiz neu. Heißt es, dass es passt, ist das Gespräch abgeschlossen.`,
+    felder: `ANGABEN
+- titel: worum es geht, höchstens sechs Wörter
+- inhalt: die Aussagen in der Reihenfolge des Diktats, nichts weglassen
+- aufgaben: nur, was ausdrücklich zu tun ist, mit Termin, wenn einer genannt wird
+- firma und personen: nur, wenn sie vorkommen`,
+    frage: 'Welche der beiden Anlagen meinst du?',
+    aufbau: `{"titel": "", "inhalt": [""], "aufgaben": [{"aktion": "", "bis": ""}], "firma": "", "personen": [""]}`,
+    kurz: 'nennst du den Titel und fragst, ob es passt',
+  },
+  recherche: {
+    fuer: 'Rechercheaufträge',
+    lage: 'Dein Gegenüber ist auf Dienstreise an einer Firma vorbeigekommen, die interessant aussieht, und sagt dir, was aufgefallen ist.',
+    aufgabe: 'Mach daraus einen Auftrag für eine spätere Recherche. Recherchiere nicht selbst und behaupte nichts über die Firma, das nicht gesagt wurde.',
+    ablauf: `1. Du erstellst den Auftrag sofort nach dem ersten Diktat. Nur wenn weder ein Name noch ein Merkmal der Firma genannt wurde, fragst du einmal danach.
+2. Danach: Soll etwas geändert oder ergänzt werden, lieferst du den ganzen Auftrag neu. Heißt es, dass es passt, ist das Gespräch abgeschlossen.`,
+    felder: `ANGABEN
+- firma: der Name, so wie er gehört oder am Schild gelesen wurde, sonst leer
+- titel: höchstens sechs Wörter, etwa Name oder Merkmal der Firma
+- beobachtung: was zu sehen war (Schild, Gebäude, Fahrzeuge, Branche)
+- ort_hinweis: Ort, Straße, Abfahrt oder Straßenseite, wenn genannt
+- fragen: was geklärt werden soll. Wurde nichts gesagt, bleibt das leer`,
+    frage: 'Stand ein Name am Gebäude, oder woran erkennt man die Firma?',
+    aufbau: `{"firma": "", "titel": "", "beobachtung": [""], "ort_hinweis": "", "fragen": [""]}`,
+    kurz: 'nennst du die Firma oder das Merkmal und fragst, ob es passt',
+  },
+};
+
+// Was die App schon weiß. Die Nummer und die Koordinaten bleiben am Gerät, Mistral braucht sie nicht.
+function bekannt(s) {
+  if (s.art === 'telefonnotiz' && s.call) {
+    const c = s.call;
+    const t = [];
+    if (c.name) t.push(`Gesprächspartner laut Anrufliste: ${c.name}`);
+    if (c.richtung) t.push(`Richtung: ${c.richtung}`);
+    if (c.beginn) t.push(`Beginn: ${stamp(new Date(c.beginn))}`);
+    if (c.dauer !== null) t.push(`Dauer: ${dauerText(c.dauer)}`);
+    return t.length ? `\n\nSCHON BEKANNT, danach nicht fragen\n- ${t.join('\n- ')}` : '';
+  }
+  if (s.art === 'recherche') {
+    return s.fix
+      ? '\n\nSCHON BEKANNT, danach nicht fragen\n- Zeitpunkt und Standort hält die App selbst fest.'
+      : '\n\nDer Standort ist nicht bekannt. Wurde kein Ort genannt, frag einmal nach Ort oder Straße.';
+  }
+  return '';
+}
+
+function systemPrompt(s = sess, now = new Date()) {
+  const a = ANWEISUNG[s.art] || ANWEISUNG.besuchsbericht;
+  const w = artOf(s);
+  const heute = new Intl.DateTimeFormat('de-AT', { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' }).format(now);
+  const zeit = new Intl.DateTimeFormat('de-AT', { hour: '2-digit', minute: '2-digit' }).format(now);
+  const name = S.userName.trim();
+  const rolle = S.userRole.trim();
+  const terms = termList();
+  const wer = name ? `Du sprichst mit ${name}${rolle ? ` (${rolle})` : ''}.` : rolle ? `Du sprichst mit einer Person aus diesem Umfeld: ${rolle}.` : '';
+  return `Du bist ein Assistent für ${a.fuer}. ${wer} ${a.lage} Du bekommst den Text aus einer Spracherkennung, deine Antworten werden vorgelesen. Lesen und tippen geht während der Fahrt nicht.
+
+Heute ist ${heute} (${isoDate(now)}), ${zeit} Uhr.
+
+AUFGABE
+${a.aufgabe}
+
+ABLAUF
+${a.ablauf}
+
+${a.felder}${bekannt(s)}
 
 REGELN
-- Erfinde nichts. Was nicht gesagt wurde, bleibt leer. Frag lieber nach.
+- Erfinde nichts. Was nicht gesagt wurde, bleibt leer.${s.art === 'besuchsbericht' ? ' Frag lieber nach.' : ''}
 - Übernimm Fachbegriffe, Zahlen, Einheiten, Normen und Namen genau so, wie sie gesagt wurden.
 - Die Spracherkennung verhört sich manchmal. Klingt ein Name oder eine Zahl seltsam, frag nach.${
     terms.length
@@ -776,17 +1050,17 @@ REGELN
 - Kommt eine Frage oder eine Korrektur, geh darauf ein und mach dann weiter.
 
 ANTWORTFORMAT
-Antworte immer nur mit einem JSON-Objekt mit den Feldern sagen, status und bericht.
+Antworte immer nur mit einem JSON-Objekt mit den Feldern sagen, status und bericht. In bericht steht ${w.nom}.
 - status "frage": Du fragst nach oder bestätigst kurz. bericht ist null.
-- status "bericht": Du lieferst den fertigen oder geänderten Bericht. In sagen nennst du die Firma und das Wichtigste in einem Satz und fragst, ob etwas geändert werden soll.
+- status "bericht": Du lieferst ${w.akk}, fertig oder geändert. In sagen ${a.kurz}.
 - status "abgeschlossen": Es passt so. sagen ist eine kurze Verabschiedung, bericht ist null.
 
 Beispiel für eine Rückfrage:
-{"sagen": "Mit wem hast du gesprochen, und was ist als Nächstes zu tun?", "status": "frage", "bericht": null}
+{"sagen": "${a.frage}", "status": "frage", "bericht": null}
 
 Aufbau von bericht:
-{"firma": "", "kontakte": [{"name": "", "funktion": ""}], "datum": "JJJJ-MM-TT", "ort": "", "dauer": "", "besprechungspunkte": [""], "ergebnisse": [""], "technische_details": [""], "naechste_schritte": [{"aktion": "", "verantwortlich": "", "bis": ""}], "offene_fragen": [""], "einschaetzung": ""}
-datum ist der Tag des Termins. Schreib die Einträge als kurze, vollständige Sätze. Was fehlt, bleibt "" oder [].`;
+${a.aufbau}
+Schreib die Einträge als kurze, vollständige Sätze. Was fehlt, bleibt "" oder [].`;
 }
 
 /* ================= Bericht als Markdown (Vorlage aus dem CRM) ================= */
@@ -823,7 +1097,115 @@ function nameSlug(s) {
 }
 const cell = (s) => str(s).replace(/\|/g, '/');
 
-function buildMarkdown(r, at) {
+const yq = (s) => JSON.stringify(str(s)); // gültiger YAML-Text in Anführungszeichen
+const dauerText = (sek) => (sek < 60 ? sek + ' s' : Math.round(sek / 60) + ' min');
+
+function buildMarkdown(r, at, s = sess) {
+  if (s.art === 'telefonnotiz') return mdTelefon(r, at, s);
+  if (s.art === 'notiz') return mdNotiz(r, at, s);
+  if (s.art === 'recherche') return mdRecherche(r, at, s);
+  return mdBesuch(r, at);
+}
+
+function mdListe(L, titel, items) {
+  L.push('## ' + titel, '');
+  items.forEach((t) => L.push('- ' + t));
+  if (items.length) L.push('');
+}
+
+function mdSchritte(L, v) {
+  L.push('## Nächste Schritte', '', '| Aktion | Verantwortlich | Bis wann |', '|---|---|---|');
+  const steps = arr(v)
+    .map((x) => (typeof x === 'string' ? { aktion: x } : x || {}))
+    .filter((x) => str(x.aktion));
+  if (steps.length) steps.forEach((x) => L.push('| ' + cell(x.aktion) + ' | ' + cell(x.verantwortlich) + ' | ' + cell(x.bis) + ' |'));
+  else L.push('| | | |');
+}
+
+function mdFuss(tag, at) {
+  return ['tags: [' + tag + ']', 'erstellt: ' + stamp(at ? new Date(at) : new Date()), 'rag-ingestion: pseudonymisiert', 'status: draft', 'quelle: sprachdialog', '---', ''];
+}
+
+// Ordner und Dateiname wie bei der Vorlage Template-Telefonnotiz: 01-CRM/Telefonate, JJJJ-MM-TT-Kontakt-Tel.md
+function mdTelefon(r, at, s) {
+  const c = s.call || {};
+  const k = typeof r.kontakt === 'string' ? { name: r.kontakt } : r.kontakt || {};
+  const begin = c.beginn ? new Date(c.beginn) : null;
+  const datum = begin ? isoDate(begin) : /^\d{4}-\d{2}-\d{2}$/.test(str(r.datum)) ? str(r.datum) : isoDate(new Date(s.started));
+  const zeit = begin ? hhmm(begin) : /^\d{1,2}:\d{2}$/.test(str(r.uhrzeit)) ? str(r.uhrzeit).padStart(5, '0') : '';
+  const name = nameSlug(k.name || c.name) || 'Kontakt-unbekannt';
+  const firma = nameSlug(r.firma) || 'Firma-unbekannt';
+  const richtung = c.richtung || (/^(ein|aus)gehend$/.test(str(r.richtung)) ? str(r.richtung) : '');
+  const dauer = Number.isFinite(c.dauer) ? dauerText(c.dauer) : str(r.dauer);
+  const projekte = strs(r.projekte).map(nameSlug).filter(Boolean);
+  const L = ['---', 'type: telefonnotiz', 'datum: ' + datum, 'uhrzeit: ' + yq(zeit), 'firma: ' + firma, 'kontakt: ' + yq(name)];
+  L.push('projekte: [' + projekte.map(yq).join(', ') + ']', 'richtung: ' + yq(richtung), 'nummer: ' + yq(c.nr), 'dauer: ' + yq(dauer));
+  L.push(...mdFuss('telefonnotiz', at));
+  L.push('# Telefonnotiz — ' + datum + ' — ' + name, '');
+  L.push('**Kontakt:** [[' + name + ']]' + (str(k.funktion) ? ' (' + str(k.funktion) + ')' : ''));
+  L.push('**Firma:** [[' + firma + ']]');
+  if (projekte.length) L.push('**Projekte:** ' + projekte.map((p) => '[[' + p + ']]').join(', '));
+  L.push('', '| Richtung | Nummer | Beginn | Dauer |', '|---|---|---|---|');
+  L.push('| ' + [richtung, c.nr, zeit, dauer].map(cell).join(' | ') + ' |', '');
+  mdListe(L, 'Gesprächsinhalt', strs(r.inhalt));
+  mdListe(L, 'Ergebnisse', strs(r.ergebnisse));
+  mdSchritte(L, r.naechste_schritte);
+  L.push('');
+  mdListe(L, 'Offene Fragen', strs(r.offene_fragen));
+  return L.join('\n').trimEnd() + '\n';
+}
+
+function mdNotiz(r, at, s) {
+  const t = new Date(s.started);
+  const titel = str(r.titel) || 'Notiz';
+  const firma = nameSlug(r.firma);
+  const personen = strs(r.personen).map(nameSlug).filter(Boolean);
+  const L = ['---', 'type: notiz', 'titel: ' + yq(titel), 'datum: ' + isoDate(t), 'uhrzeit: ' + yq(hhmm(t))];
+  if (firma) L.push('firma: ' + firma);
+  L.push(...mdFuss('notiz', at));
+  L.push('# ' + titel, '');
+  if (firma) L.push('**Firma:** [[' + firma + ']]');
+  if (personen.length) L.push('**Personen:** ' + personen.map((p) => '[[' + p + ']]').join(', '));
+  if (firma || personen.length) L.push('');
+  strs(r.inhalt).forEach((x) => L.push('- ' + x));
+  const todo = arr(r.aufgaben)
+    .map((x) => (typeof x === 'string' ? { aktion: x } : x || {}))
+    .filter((x) => str(x.aktion));
+  if (todo.length) {
+    L.push('', '## Aufgaben', '');
+    todo.forEach((x) => L.push('- [ ] ' + str(x.aktion) + (str(x.bis) ? ' (bis ' + str(x.bis) + ')' : '')));
+  }
+  return L.join('\n').trimEnd() + '\n';
+}
+
+// „auftrag: offen“ ist das Kennzeichen, nach dem Claude die Aufträge sucht.
+function mdRecherche(r, at, s) {
+  const t = new Date(s.started);
+  const f = s.fix;
+  const firma = str(r.firma);
+  const titel = firma || str(r.titel) || 'Firma unbekannt';
+  const L = ['---', 'type: rechercheauftrag', 'titel: ' + yq(titel), 'auftrag: offen', 'datum: ' + isoDate(t), 'uhrzeit: ' + yq(hhmm(t)), 'firma: ' + yq(firma)];
+  if (f) L.push('lat: ' + f.lat, 'lon: ' + f.lon, 'genauigkeit-m: ' + f.acc);
+  L.push(...mdFuss('rechercheauftrag', at));
+  L.push('# Rechercheauftrag — ' + isoDate(t) + ' — ' + titel, '');
+  L.push('**Firma laut Diktat:** ' + (firma || 'kein Name genannt'));
+  L.push('**Vorbeigekommen:** ' + pad(t.getDate()) + '.' + pad(t.getMonth() + 1) + '.' + t.getFullYear() + ', ' + hhmm(t) + ' Uhr');
+  if (f) {
+    const wann = Math.abs(f.dt) < 2 ? 'beim Antippen' : Math.abs(f.dt) < 120 ? Math.abs(f.dt) + ' s ' + (f.dt < 0 ? 'vor' : 'nach') + ' dem Antippen' : 'erst um ' + hhmm(f.t) + ' Uhr';
+    L.push('**Standort:** [' + f.lat + ', ' + f.lon + '](https://www.openstreetmap.org/?mlat=' + f.lat + '&mlon=' + f.lon + '#map=18/' + f.lat + '/' + f.lon + ') (auf ' + f.acc + ' m genau, gemessen ' + wann + ')');
+    if (f.speed > 3 && f.heading !== null) L.push('**Fahrt:** ' + Math.round(f.speed * 3.6) + ' km/h Richtung ' + kompass(f.heading) + ' (' + Math.round(f.heading) + '°)');
+  } else {
+    L.push('**Standort:** nicht verfügbar');
+  }
+  if (str(r.ort_hinweis)) L.push('**Hinweis zum Ort:** ' + str(r.ort_hinweis));
+  L.push('');
+  mdListe(L, 'Was aufgefallen ist', strs(r.beobachtung));
+  mdListe(L, 'Was zu klären ist', strs(r.fragen));
+  L.push('## Ergebnis', '', '<!-- Trägt Claude nach der Recherche ein und setzt „auftrag: erledigt“ -->');
+  return L.join('\n') + '\n';
+}
+
+function mdBesuch(r, at) {
   const now = at ? new Date(at) : new Date();
   const datum = /^\d{4}-\d{2}-\d{2}$/.test(str(r.datum)) ? str(r.datum) : isoDate(now);
   const firma = nameSlug(r.firma) || 'Firma-unbekannt';
@@ -871,6 +1253,15 @@ function fileNameFromMd(md) {
   };
   const datum = /^\d{4}-\d{2}-\d{2}$/.test(get('datum')) ? get('datum') : isoDate(new Date());
   const firma = nameSlug(get('firma'));
+  const zeit = /^\d{2}:\d{2}$/.test(get('uhrzeit')) ? '-' + get('uhrzeit').replace(':', '') : '';
+  switch (get('type')) {
+    case 'telefonnotiz':
+      return datum + '-' + (nameSlug(get('kontakt')) || 'Kontakt-unbekannt') + '-Tel.md';
+    case 'notiz':
+      return datum + zeit + '-' + (nameSlug(get('titel')).slice(0, 60) || 'Notiz') + '.md';
+    case 'rechercheauftrag':
+      return datum + zeit + '-Recherche-' + (nameSlug(get('titel')).slice(0, 60) || 'Firma-unbekannt') + '.md';
+  }
   return datum + (firma ? '-' + firma : '-Besuchsbericht') + '.md';
 }
 
@@ -918,14 +1309,15 @@ function tryResume() {
   advance(++flow);
 }
 
-async function startOrResume() {
+async function startOrResume(art = 'besuchsbericht') {
   await unlockAudio();
   if (!S.apiKey) {
     showSettings();
     return;
   }
   if (!sess) {
-    sess = newSession();
+    sess = newSession(art);
+    if (art === 'recherche') startFix();
     await persist();
     renderAll();
   }
@@ -934,7 +1326,7 @@ async function startOrResume() {
   keepAwake(true);
   clearBanner();
   if (sess.audioQueue.length || sess.pendingText) return advance(f);
-  if (!sess.log.length) await say('Erzähl mir vom Besuch. Ich höre zu.');
+  if (!sess.log.length) await say(sess.call && sess.call.name ? 'Telefonat mit ' + sess.call.name + '. Erzähl.' : artOf().start);
   else if (sess.lastQuestion) await say(sess.lastQuestion, false);
   return listenTurn(f);
 }
@@ -965,40 +1357,67 @@ async function listenTurn(f) {
   return advance(f);
 }
 
+// Schreibt die wartenden Aufnahmen um und holt die Antwort. Läuft für denselben Bericht nur einmal zugleich.
 function processQueue() {
-  if (!queueBusy) {
-    queueBusy = (async () => {
-      while (sess.audioQueue.length) {
-        renderMain('Spracherkennung …');
-        const key = sess.audioQueue[0];
-        const blob = await kvGet(key).catch(() => null);
-        if (blob) {
-          const text = (await transcribe(blob, sess.lastQuestion)).trim();
-          if (text) {
-            sess.pendingText = sess.pendingText ? sess.pendingText + '\n' + text : text;
-            addLog('du', text);
-          }
-        }
-        sess.audioQueue.shift();
-        await kvDel(key).catch(() => {});
-        await persist();
-        renderNet();
+  if (queueBusy && queueBusy.of === sess) return queueBusy.run;
+  const job = { of: sess };
+  job.run = runQueue(sess).finally(() => {
+    if (queueBusy === job) queueBusy = null;
+  });
+  queueBusy = job;
+  return job.run;
+}
+
+// Wird der Bericht währenddessen verworfen, darf nichts davon in den nächsten geraten.
+function stillCurrent(s) {
+  if (sess !== s) throw new ApiError('gone', 'Die Notiz wurde verworfen.');
+}
+
+async function runQueue(s) {
+  while (s.audioQueue.length) {
+    renderMain('Spracherkennung …');
+    const key = s.audioQueue[0];
+    const blob = await kvGet(key).catch(() => null);
+    stillCurrent(s);
+    let text = '';
+    let why = '';
+    if (blob) {
+      try {
+        text = (await transcribe(blob, s.lastQuestion)).trim();
+        if (!text) why = 'kein Text erkannt';
+      } catch (e) {
+        if (e.kind !== 'format' && e.kind !== 'too_long') throw e;
+        why = (e.status ? e.status + ' ' : '') + e.message;
       }
-      const userText = (sess.pendingText || '').trim();
-      if (!userText) return null;
-      renderMain('Mistral denkt nach …');
-      const raw = await chat([{ role: 'system', content: systemPrompt() }, ...sess.history, { role: 'user', content: userText }]);
-      const reply = parseReply(raw);
-      sess.history.push({ role: 'user', content: userText }, { role: 'assistant', content: raw });
-      sess.pendingText = '';
-      applyReply(reply);
-      await persist();
-      return reply;
-    })().finally(() => {
-      queueBusy = null;
-    });
+      stillCurrent(s);
+    }
+    s.audioQueue.shift();
+    if (text) {
+      s.pendingText = s.pendingText ? s.pendingText + '\n' + text : text;
+      addLog('du', text);
+    } else if (blob) {
+      s.aside.push({ key, t: parseInt(key.slice(6, -4), 36) || Date.now(), why });
+      s.asideNew = true;
+    } else {
+      addLog('app', 'Eine Aufnahme war am Gerät nicht mehr lesbar und fehlt ' + artOf(s).dat + '.');
+    }
+    // Erst den Text sichern, dann die Aufnahme löschen.
+    await persist();
+    if (text) await kvDel(key).catch(() => {});
+    renderNet();
+    renderAside();
   }
-  return queueBusy;
+  const userText = (s.pendingText || '').trim();
+  if (!userText) return null;
+  renderMain('Mistral denkt nach …');
+  const raw = await chat([{ role: 'system', content: systemPrompt(s) }, ...s.history, { role: 'user', content: userText }]);
+  stillCurrent(s);
+  const reply = parseReply(raw);
+  s.history.push({ role: 'user', content: userText }, { role: 'assistant', content: raw });
+  s.pendingText = '';
+  applyReply(reply);
+  await persist();
+  return reply;
 }
 
 function applyReply(r) {
@@ -1007,7 +1426,7 @@ function applyReply(r) {
     sess.reportAt = new Date().toISOString();
     sess.md = null;
     sess.mdEdited = false;
-    sess.exported = false;
+    sess.exported = '';
     sess.phase = 'bericht';
   } else if (r.status === 'abgeschlossen') {
     if (sess.report) sess.phase = 'fertig';
@@ -1037,23 +1456,30 @@ async function advance(f, opts = {}) {
   clearRetry();
   clearBanner();
   renderNet();
+  const aside = sess.asideNew;
+  sess.asideNew = false;
   if (!reply) {
-    await say('Das habe ich nicht verstanden. Sag es bitte noch einmal.');
+    await say(aside ? 'Die Aufnahme konnte ich nicht auswerten. Ich habe sie aufgehoben. Sag es bitte noch einmal.' : 'Das habe ich nicht verstanden. Sag es bitte noch einmal.');
     if (f !== flow) return;
     return listen ? listenTurn(f) : pause('Antippen zum Sprechen oder unten tippen.');
   }
   renderReport();
+  if (aside) {
+    beep('error');
+    await say('Eine Aufnahme konnte ich nicht auswerten. Sie fehlt ' + artOf().dat + ', ich habe sie aufgehoben.');
+    if (f !== flow) return;
+  }
   if (reply.status === 'abgeschlossen') {
     if (!sess.report && !sess.nudged) {
       sess.nudged = true;
-      sess.pendingText = 'Bitte erstelle jetzt den Bericht.';
+      sess.pendingText = 'Bitte erstelle jetzt ' + artOf().akk + '.';
       await persist();
       return advance(f, opts);
     }
-    await say(reply.sagen || 'Gut, dann ist der Bericht fertig.');
+    await say(reply.sagen || 'Gut, dann ist ' + artOf().nom + ' fertig.');
     return finishDialog(f, false);
   }
-  await say(reply.sagen || (reply.status === 'bericht' ? 'Der Bericht ist fertig. Soll ich noch etwas ändern?' : 'Erzähl weiter.'));
+  await say(reply.sagen || (reply.status === 'bericht' ? cap(artOf().nom) + ' ist fertig. Soll ich noch etwas ändern?' : 'Erzähl weiter.'));
   if (f !== flow) return;
   return listen ? listenTurn(f) : pause('Antippen zum Sprechen oder unten tippen.');
 }
@@ -1077,17 +1503,6 @@ async function onApiError(e, f, listen = true) {
       if (f !== flow) return;
     }
     return listen ? listenTurn(f) : pause('Wartet auf Netz. Es geht von selbst weiter.');
-  }
-  if ((e.kind === 'format' || e.kind === 'too_long') && sess.audioQueue.length) {
-    // Diese eine Aufnahme ist nicht zu retten. Verwerfen und neu fragen.
-    const key = sess.audioQueue.shift();
-    await kvDel(key).catch(() => {});
-    await persist();
-    showBanner('Die letzte Aufnahme ließ sich nicht verarbeiten: ' + (e.status ? e.status + ' ' : '') + e.message);
-    beep('error');
-    await say('Die letzte Aufnahme konnte ich nicht verarbeiten. Sag es bitte noch einmal.');
-    if (f !== flow) return;
-    return listen ? listenTurn(f) : pause('Antippen zum Sprechen oder unten tippen.');
   }
   const texts = {
     auth: ['Der Mistral-Schlüssel ist abgelaufen oder ungültig. Bitte in den Einstellungen einen neuen eintragen.', 'Der Mistral-Schlüssel ist abgelaufen oder ungültig.'],
@@ -1117,7 +1532,7 @@ function micFailed(e) {
 async function finishDialog(f, timedOut) {
   sess.phase = 'fertig';
   await persist();
-  if (timedOut) await say('Ich höre jetzt auf. Der Bericht bleibt in der App, bis du ihn ablegst.');
+  if (timedOut) await say('Ich höre jetzt auf. ' + cap(artOf().nom) + ' bleibt in der App, bis du ' + artOf().pronAkk + ' ablegst.');
   if (f !== flow) return;
   active = false;
   keepAwake(false);
@@ -1127,8 +1542,15 @@ async function finishDialog(f, timedOut) {
 }
 
 async function confirmNew() {
-  if (sess && sess.report && !sess.exported && !confirm('Der Bericht wurde noch nicht abgelegt. Trotzdem verwerfen?')) return false;
-  if (sess && !sess.report && sess.log.length && !confirm('Den laufenden Bericht verwerfen?')) return false;
+  if (sess) {
+    const n = sess.audioQueue.length + sess.aside.length;
+    const extra = n ? '\n' + (n === 1 ? 'Eine Aufnahme ist' : n + ' Aufnahmen sind') + ' nicht ausgewertet und ' + (n === 1 ? 'wird' : 'werden') + ' mitgelöscht.' : '';
+    let frage = '';
+    if (sess.report && !sess.exported) frage = cap(artOf().nom) + ' wurde noch nicht abgelegt. Trotzdem verwerfen?';
+    else if (sess.report) frage = 'Ist ' + artOf().nom + ' wirklich angekommen (' + sess.exported + ')? Hier wird ' + artOf().pron + ' jetzt gelöscht.';
+    else if (sess.log.length || n || sess.call || sess.fix) frage = cap(artOf().akk) + ' verwerfen?';
+    if (frage && !confirm(frage + extra)) return false;
+  }
   ++flow;
   stopSpeaking();
   if (rec) rec.stop('cancel');
@@ -1150,8 +1572,7 @@ async function onMain() {
     case 'paused':
       return startOrResume();
     case 'done':
-      if (await confirmNew()) return startOrResume();
-      return;
+      return confirmNew();
     case 'speaking': {
       const f = ++flow;
       stopSpeaking();
@@ -1163,6 +1584,30 @@ async function onMain() {
     default:
       return;
   }
+}
+
+function onKind(art) {
+  if (!sess) return startOrResume(art);
+}
+
+// Während einer laufenden Notiz: Ort und Zeit sofort festhalten, die Aufnahme läuft weiter.
+function onPin() {
+  if (navigator.vibrate) navigator.vibrate(80);
+  return vormerken({ art: 'recherche', t: Date.now() });
+}
+
+async function onWaiting(it) {
+  if (sess) return;
+  vorgemerkt = vorgemerkt.filter((x) => x !== it);
+  await openArt(it);
+  await saveVorgemerkt();
+}
+
+async function onWaitingDrop(it) {
+  if (!confirm('Diese Vormerkung löschen?')) return;
+  vorgemerkt = vorgemerkt.filter((x) => x !== it);
+  await saveVorgemerkt();
+  renderKinds();
 }
 
 function onPause() {
@@ -1178,11 +1623,7 @@ async function sendText(text, logText) {
     showSettings();
     return;
   }
-  if (state === 'done' && !(await confirmNew())) return;
-  if (!sess) {
-    sess = newSession();
-    renderAll();
-  }
+  if (!sess) return;
   const f = ++flow;
   stopSpeaking();
   if (rec) rec.stop('cancel');
@@ -1193,30 +1634,81 @@ async function sendText(text, logText) {
   return advance(f, { listen: false });
 }
 
+/* ---------- Aufnahmen ohne Ergebnis ---------- */
+
+async function onAsideRetry() {
+  if (!sess || !sess.aside.length) return;
+  if (state === 'working') {
+    showBanner('Bitte warten, bis die laufende Antwort da ist.', 'info');
+    return;
+  }
+  if (sess.mdEdited && !confirm(cap(artOf().nom) + ' wird dabei neu erstellt, deine Änderungen am Text gehen verloren. Trotzdem?')) return;
+  await unlockAudio();
+  const f = ++flow;
+  stopSpeaking();
+  if (rec) rec.stop('cancel');
+  active = true;
+  sess.audioQueue.push(...sess.aside.map((a) => a.key)); // hinten anstellen: vorne kann gerade eine in Arbeit sein
+  sess.aside = [];
+  await persist();
+  renderAside();
+  renderNet();
+  return advance(f, { listen: false });
+}
+
+async function onAsideSave() {
+  if (!sess) return;
+  for (const a of sess.aside) {
+    const blob = await kvGet(a.key).catch(() => null);
+    if (blob) saveFile(blob, 'aufnahme-' + stamp(new Date(a.t)).replace(' ', '-').replace(':', '') + extFor(blob.type));
+  }
+}
+
+async function onAsideDrop() {
+  if (!sess || !sess.aside.length || !confirm('Die nicht ausgewerteten Aufnahmen endgültig löschen?')) return;
+  const keys = sess.aside.map((a) => a.key);
+  sess.aside = [];
+  await persist();
+  for (const k of keys) await kvDel(k).catch(() => {});
+  renderAside();
+}
+
 function onReportNow() {
   if (!sess) return;
-  return sendText('Bitte erstelle jetzt den Bericht mit dem, was du hast.', '(Bericht jetzt erstellen)');
+  return sendText('Bitte erstelle jetzt ' + artOf().akk + ' mit dem, was du hast.', '(' + artOf().name + ' jetzt erstellen)');
 }
 
 /* ---------- Bericht ablegen ---------- */
 
-function markExported() {
+// Ob Obsidian die Notiz angelegt hat, erfährt die App nicht. Sie merkt sich nur den Weg
+// und fragt vor dem Löschen in jedem Fall nach.
+function markExported(way) {
   if (sess) {
-    sess.exported = true;
+    sess.exported = way;
     persist();
   }
 }
 
+function saveFile(blob, name) {
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = name;
+  document.body.append(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 10000);
+}
+
 // Obsidian legt die Notiz mit „new“ im angegebenen Vault und Ordner an.
 function obsidianUri(md) {
-  const folder = String(S.folder || '').replace(/^\/+|\/+$/g, '');
+  const folder = String(S[artOf().folder] || '').replace(/^\/+|\/+$/g, '');
   const path = (folder ? folder + '/' : '') + fileNameFromMd(md).replace(/\.md$/, '');
   return 'obsidian://new?vault=' + encodeURIComponent(S.vaultName.trim()) + '&file=' + encodeURIComponent(path) + '&content=' + encodeURIComponent(md);
 }
 
 function exportObsidian() {
   location.href = obsidianUri(currentMd());
-  markExported();
+  markExported('Obsidian');
 }
 
 async function exportShare() {
@@ -1227,7 +1719,7 @@ async function exportShare() {
   }
   try {
     await navigator.share({ title: fileNameFromMd(md), text: md });
-    markExported();
+    markExported('geteilt');
   } catch (e) {
     if (e.name !== 'AbortError') showBanner('Teilen ging nicht: ' + e.message);
   }
@@ -1240,22 +1732,19 @@ async function exportCopy() {
   } catch {
     const ta = $('reportMd');
     ta.select();
-    document.execCommand('copy');
+    if (!document.execCommand('copy')) {
+      showBanner('Kopieren ging nicht. Bitte „Teilen“ oder „Als Datei“ nehmen.');
+      return;
+    }
   }
-  showBanner('Der Bericht ist in der Zwischenablage.', 'info');
-  markExported();
+  showBanner(cap(artOf().nom) + ' ist in der Zwischenablage.', 'info');
+  markExported('Zwischenablage');
 }
 
 function exportDownload() {
   const md = currentMd();
-  const a = document.createElement('a');
-  a.href = URL.createObjectURL(new Blob([md], { type: 'text/markdown;charset=utf-8' }));
-  a.download = fileNameFromMd(md);
-  document.body.append(a);
-  a.click();
-  a.remove();
-  setTimeout(() => URL.revokeObjectURL(a.href), 10000);
-  markExported();
+  saveFile(new Blob([md], { type: 'text/markdown;charset=utf-8' }), fileNameFromMd(md));
+  markExported('Datei');
 }
 
 /* ================= Anzeige ================= */
@@ -1266,18 +1755,58 @@ const LABELS = {
   listening: ['Ich höre', 'Antippen, wenn du fertig bist'],
   working: ['Moment …', ''],
   paused: ['Weiter', 'Antippen zum Weitersprechen'],
-  done: ['Fertig', 'Bericht unten ablegen. Antippen für einen neuen.'],
+  done: ['Fertig', 'Unten ablegen. Antippen für etwas Neues.'],
 };
 
 function renderMain(sub) {
   const b = $('mainBtn');
   b.className = 'main ' + state;
-  const [lbl, def] = LABELS[state] || ['', ''];
+  const neu = state === 'paused' && sess && !sess.log.length && !sess.audioQueue.length && !sess.pendingText;
+  const [lbl, def] = LABELS[neu ? 'idle' : state] || ['', ''];
   $('mainLbl').textContent = lbl;
   $('mainSub').textContent = sub !== undefined ? sub : def;
   $('btnPause').hidden = !['speaking', 'listening', 'working'].includes(state);
   $('btnReportNow').hidden = !(sess && sess.history.length && !sess.report && state !== 'done');
   $('btnNew').hidden = !sess;
+  $('btnNew').textContent = artOf().neu;
+  $('btnReportNow').textContent = artOf().name + ' jetzt erstellen';
+  $('title').textContent = sess ? artOf().name : 'Neue Notiz';
+  // Ohne laufende Notiz stehen die vier Arten zur Wahl, der große Knopf kommt erst danach.
+  b.hidden = !sess;
+  $('typeForm').hidden = !sess || state === 'done';
+  $('btnPin').hidden = !sess;
+  renderKinds();
+}
+
+function renderKinds() {
+  $('kinds').hidden = !!sess;
+  const ol = $('waiting');
+  ol.textContent = '';
+  ol.hidden = !!sess || !vorgemerkt.length;
+  if (ol.hidden) return;
+  for (const it of vorgemerkt) {
+    const li = document.createElement('li');
+    const go = document.createElement('button');
+    go.type = 'button';
+    go.textContent = ARTEN[it.art].name + ', ' + when(new Date(it.t).toISOString()) + (it.call && it.call.name ? ', ' + it.call.name : '') + (it.art === 'recherche' && !it.fix ? ' (ohne Standort)' : '');
+    go.addEventListener('click', () => onWaiting(it));
+    const del = document.createElement('button');
+    del.type = 'button';
+    del.textContent = '✕';
+    del.setAttribute('aria-label', 'Vormerkung löschen');
+    del.addEventListener('click', () => onWaitingDrop(it));
+    li.append(go, del);
+    ol.append(li);
+  }
+}
+
+function renderFix() {
+  const box = $('fixBox');
+  box.hidden = !sess || sess.art !== 'recherche';
+  if (box.hidden) return;
+  const f = sess.fix;
+  $('fixText').textContent = f ? 'Standort: ' + f.lat + ', ' + f.lon + ' (auf ' + f.acc + ' m genau, ' + hhmm(f.t) + ' Uhr)' : sess.fixErr || 'Standort wird bestimmt …';
+  $('btnFix').hidden = !!f || !sess.fixErr;
 }
 
 function addLog(who, text) {
@@ -1312,8 +1841,20 @@ function renderReport() {
   box.hidden = false;
   const ta = $('reportMd');
   if (document.activeElement !== ta && ta.value !== md) ta.value = md;
+  $('reportName').textContent = artOf().name;
+  $('hintRecherche').hidden = sess.art !== 'recherche';
   $('fileName').textContent = fileNameFromMd(md);
   $('btnObsidian').hidden = !S.vaultName.trim();
+}
+
+function renderAside() {
+  const n = sess ? sess.aside.length : 0;
+  $('asideBox').hidden = !n;
+  if (!n) return;
+  $('asideText').textContent =
+    (n === 1 ? 'Eine Aufnahme ließ sich' : n + ' Aufnahmen ließen sich') +
+    ' nicht auswerten und ' + (n === 1 ? 'fehlt' : 'fehlen') + ' ' + artOf().dat + ': ' +
+    sess.aside.map((a) => hhmm(a.t) + ' Uhr (' + a.why + ')').join(', ');
 }
 
 function renderNet() {
@@ -1329,6 +1870,8 @@ function renderAll() {
   renderMain();
   renderLog();
   renderReport();
+  renderAside();
+  renderFix();
   renderNet();
 }
 
@@ -1351,6 +1894,9 @@ function fillSettings() {
   $('setTerms').value = S.terms;
   $('setVault').value = S.vaultName;
   $('setFolder').value = S.folder;
+  $('setFolderTel').value = S.folderTel;
+  $('setFolderNotiz').value = S.folderNotiz;
+  $('setFolderRecherche').value = S.folderRecherche;
   $('setTts').checked = !!S.tts;
   $('setBeeps').checked = !!S.beeps;
   $('setPauseFirst').value = S.pauseFirst;
@@ -1374,6 +1920,9 @@ function readSettings() {
     terms: $('setTerms').value,
     vaultName: $('setVault').value.trim(),
     folder: $('setFolder').value.trim(),
+    folderTel: $('setFolderTel').value.trim(),
+    folderNotiz: $('setFolderNotiz').value.trim(),
+    folderRecherche: $('setFolderRecherche').value.trim(),
     tts: $('setTts').checked,
     beeps: $('setBeeps').checked,
     pauseFirst: num('setPauseFirst', DEFAULTS.pauseFirst),
@@ -1455,8 +2004,18 @@ async function onMicTest() {
   }
 }
 
+function onGeoTest() {
+  if (!navigator.geolocation) return settingsMsg('Dieser Browser liefert keinen Standort.', 'err');
+  settingsMsg('Standort wird bestimmt …');
+  navigator.geolocation.getCurrentPosition(
+    (p) => settingsMsg('Der Standort ist freigegeben (auf ' + Math.round(p.coords.accuracy) + ' m genau).', 'ok'),
+    (e) => settingsMsg(e.code === 1 ? 'Kein Zugriff auf den Standort. Bitte in Chrome für diese Seite erlauben.' : 'Freigegeben, aber gerade kein Standort: ' + e.message, e.code === 1 ? 'err' : 'warn'),
+    { enableHighAccuracy: true, timeout: 20000 }
+  );
+}
+
 async function onWipe() {
-  if (!confirm('Schlüssel, Einstellungen und den laufenden Bericht auf diesem Gerät löschen?')) return;
+  if (!confirm('Schlüssel, Einstellungen, die laufende Notiz und alle Vormerkungen auf diesem Gerät löschen?')) return;
   ++flow;
   stopSpeaking();
   if (rec) rec.stop('cancel');
@@ -1480,6 +2039,10 @@ let mdSaveTimer = null;
 function bindUI() {
   $('mainBtn').addEventListener('click', onMain);
   $('btnPause').addEventListener('click', onPause);
+  for (const b of document.querySelectorAll('#kinds button')) b.addEventListener('click', () => onKind(b.dataset.art));
+  $('btnPin').addEventListener('click', onPin);
+  $('btnFix').addEventListener('click', startFix);
+  $('btnGeo').addEventListener('click', onGeoTest);
   $('btnReportNow').addEventListener('click', onReportNow);
   $('btnNew').addEventListener('click', confirmNew);
   $('btnSettings').addEventListener('click', showSettings);
@@ -1498,6 +2061,9 @@ function bindUI() {
   $('btnShare').addEventListener('click', exportShare);
   $('btnCopy').addEventListener('click', exportCopy);
   $('btnDownload').addEventListener('click', exportDownload);
+  $('btnAsideRetry').addEventListener('click', onAsideRetry);
+  $('btnAsideSave').addEventListener('click', onAsideSave);
+  $('btnAsideDrop').addEventListener('click', onAsideDrop);
   $('typeForm').addEventListener('submit', (e) => {
     e.preventDefault();
     const text = $('typeIn').value.trim();
@@ -1509,6 +2075,7 @@ function bindUI() {
     if (!sess) return;
     sess.md = $('reportMd').value;
     sess.mdEdited = true;
+    sess.exported = '';
     $('fileName').textContent = fileNameFromMd(sess.md);
     clearTimeout(mdSaveTimer);
     mdSaveTimer = setTimeout(persist, 600);
@@ -1518,6 +2085,7 @@ function bindUI() {
     tryResume();
   });
   window.addEventListener('offline', renderNet);
+  window.addEventListener('hashchange', () => takeIntent()); // die App war schon offen
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'visible' && active) keepAwake(true);
   });
@@ -1539,16 +2107,21 @@ async function init() {
   }
   registerSW();
   try {
-    sess = (await kvGet('session')) || null;
+    const old = await kvGet('session');
+    sess = old ? { ...newSession(), ...old } : null; // Felder ergänzen, die eine frühere Fassung nicht kannte
+    if (sess && sess.exported === true) sess.exported = 'mit einer früheren Fassung abgelegt';
   } catch (e) {
     console.warn('Gespeicherter Bericht nicht lesbar', e);
     sess = null;
   }
+  if (sess && sess.art === 'recherche' && !sess.fix && !sess.fixErr) sess.fixErr = 'Der Standort wurde nicht rechtzeitig bestimmt.';
+  vorgemerkt = (await kvGet('vorgemerkt').catch(() => null)) || [];
   await cleanupAudio();
   renderAll();
   if (sess && sess.phase === 'fertig') setState('done');
-  else if (sess) setState('paused', 'Offener Bericht vom ' + when(sess.started) + '. Antippen zum Weitermachen.');
+  else if (sess) setState('paused', 'Noch offen vom ' + when(sess.started) + '. Antippen zum Weitermachen.');
   else setState('idle');
+  await takeIntent();
   if (!S.apiKey) showSettings();
   if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
 }

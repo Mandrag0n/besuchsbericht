@@ -3,7 +3,7 @@
  * Aufrufe an die API gehen nie über den Cache. */
 'use strict';
 
-const CACHE = 'besuchsbericht-v2.0.0';
+const CACHE = 'besuchsbericht-v2.2.0';
 const SHELL = ['./', 'index.html', 'app.js', 'manifest.webmanifest', 'icon.svg', 'icon-192.png', 'icon-512.png'];
 const SHELL_NAMES = new Set(SHELL.filter((p) => p !== './'));
 
