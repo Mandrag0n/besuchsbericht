@@ -1,4 +1,4 @@
-/* Besuchsbericht-PWA v2.2 (Dezember 2026)
+/* Besuchsbericht-PWA v2.3 (Dezember 2026)
  *
  * Sprachdialog für Besuchsbericht, Telefonnotiz, allgemeine Notiz und Rechercheauftrag. Alles läuft über die Mistral-API:
  *   Spracherkennung  POST <API-Adresse>/audio/transcriptions  (Voxtral)
@@ -13,7 +13,7 @@
  */
 'use strict';
 
-const APP_VERSION = '2.2.0';
+const APP_VERSION = '2.3.0';
 const $ = (id) => document.getElementById(id);
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -936,13 +936,13 @@ const ANWEISUNG = {
 - kontakte: die Gesprächspartner, mit Funktion, wenn sie genannt wird
 - besprechungspunkte: worüber gesprochen wurde
 - ergebnisse: was vereinbart oder entschieden wurde
-- naechste_schritte: was als Nächstes passiert, wer es macht und bis wann
+- naechste_schritte: alles, was noch zu tun ist oder zugesagt wurde, egal von wem, wer es macht und bis wann
 
 WEITERE ANGABEN, nur wenn sie vorkommen
-datum (wenn der Termin nicht heute war), ort, dauer, technische_details, offene_fragen, einschaetzung (interne Einschätzung, nicht für den Kunden)`,
+datum (nur wenn der Termin nicht heute war), ort, dauer, technische_details, offene_fragen, einschaetzung (interne Einschätzung, nicht für den Kunden)`,
     frage: 'Mit wem hast du gesprochen, und was ist als Nächstes zu tun?',
-    aufbau: `{"firma": "", "kontakte": [{"name": "", "funktion": ""}], "datum": "JJJJ-MM-TT", "ort": "", "dauer": "", "besprechungspunkte": [""], "ergebnisse": [""], "technische_details": [""], "naechste_schritte": [{"aktion": "", "verantwortlich": "", "bis": ""}], "offene_fragen": [""], "einschaetzung": ""}
-datum ist der Tag des Termins.`,
+    aufbau: `{"firma": "", "kontakte": [{"name": "", "funktion": ""}], "datum": "", "ort": "", "dauer": "", "besprechungspunkte": [""], "ergebnisse": [""], "technische_details": [""], "naechste_schritte": [{"aktion": "", "verantwortlich": "", "bis": ""}], "offene_fragen": [""], "einschaetzung": ""}
+datum ist der Tag des Termins, etwa „gestern“ oder „letzten Donnerstag“.`,
     kurz: 'nennst du die Firma und das Wichtigste in einem Satz und fragst, ob etwas geändert werden soll',
   },
   telefonnotiz: {
@@ -957,11 +957,12 @@ datum ist der Tag des Termins.`,
 - kontakt: mit wem telefoniert wurde, mit Funktion, wenn sie genannt wird
 - firma: die Firma dieser Person
 - inhalt: worum es ging
+- thema: der Betreff des Gesprächs, höchstens sechs Wörter. Bilde ihn aus dem Inhalt, danach fragst du nicht.
 
 WEITERE ANGABEN, nur wenn sie vorkommen
-ergebnisse, naechste_schritte (was, wer, bis wann), offene_fragen, projekte (Namen von Projekten), richtung (eingehend oder ausgehend), datum und uhrzeit (wenn das Gespräch nicht gerade eben war), dauer`,
+ergebnisse, naechste_schritte (alles, was noch zu tun ist oder zugesagt wurde, egal von wem: was, wer, bis wann), offene_fragen, projekte (Namen von Projekten), richtung (eingehend oder ausgehend), datum und uhrzeit (wenn das Gespräch nicht gerade eben war), dauer`,
     frage: 'Von welcher Firma war der Anrufer?',
-    aufbau: `{"kontakt": {"name": "", "funktion": ""}, "firma": "", "projekte": [""], "richtung": "", "datum": "JJJJ-MM-TT", "uhrzeit": "HH:MM", "dauer": "", "inhalt": [""], "ergebnisse": [""], "naechste_schritte": [{"aktion": "", "verantwortlich": "", "bis": ""}], "offene_fragen": [""]}`,
+    aufbau: `{"kontakt": {"name": "", "funktion": ""}, "firma": "", "thema": "", "projekte": [""], "richtung": "", "datum": "", "uhrzeit": "HH:MM", "dauer": "", "inhalt": [""], "ergebnisse": [""], "naechste_schritte": [{"aktion": "", "verantwortlich": "", "bis": ""}], "offene_fragen": [""]}`,
     kurz: 'nennst du Gesprächspartner und das Wichtigste in einem Satz und fragst, ob es passt',
   },
   notiz: {
@@ -973,10 +974,10 @@ ergebnisse, naechste_schritte (was, wer, bis wann), offene_fragen, projekte (Nam
     felder: `ANGABEN
 - titel: worum es geht, höchstens sechs Wörter
 - inhalt: die Aussagen in der Reihenfolge des Diktats, nichts weglassen
-- aufgaben: nur, was ausdrücklich zu tun ist, mit Termin, wenn einer genannt wird
+- aufgaben: was ausdrücklich zu tun ist oder zugesagt wurde, mit dem, der es macht, und mit Termin, wenn einer genannt wird
 - firma und personen: nur, wenn sie vorkommen`,
     frage: 'Welche der beiden Anlagen meinst du?',
-    aufbau: `{"titel": "", "inhalt": [""], "aufgaben": [{"aktion": "", "bis": ""}], "firma": "", "personen": [""]}`,
+    aufbau: `{"titel": "", "inhalt": [""], "aufgaben": [{"aktion": "", "verantwortlich": "", "bis": ""}], "firma": "", "personen": [""]}`,
     kurz: 'nennst du den Titel und fragst, ob es passt',
   },
   recherche: {
@@ -1016,18 +1017,16 @@ function bekannt(s) {
   return '';
 }
 
-function systemPrompt(s = sess, now = new Date()) {
+// Das heutige Datum bekommt Mistral absichtlich nicht: In der Probe vom 27.12.2026 hat das Modell trotz
+// Wochentag und Datum falsch gerechnet. Es gibt Termine nur wieder, gerechnet wird in findeTermin().
+function systemPrompt(s = sess) {
   const a = ANWEISUNG[s.art] || ANWEISUNG.besuchsbericht;
   const w = artOf(s);
-  const heute = new Intl.DateTimeFormat('de-AT', { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' }).format(now);
-  const zeit = new Intl.DateTimeFormat('de-AT', { hour: '2-digit', minute: '2-digit' }).format(now);
   const name = S.userName.trim();
   const rolle = S.userRole.trim();
   const terms = termList();
   const wer = name ? `Du sprichst mit ${name}${rolle ? ` (${rolle})` : ''}.` : rolle ? `Du sprichst mit einer Person aus diesem Umfeld: ${rolle}.` : '';
   return `Du bist ein Assistent für ${a.fuer}. ${wer} ${a.lage} Du bekommst den Text aus einer Spracherkennung, deine Antworten werden vorgelesen. Lesen und tippen geht während der Fahrt nicht.
-
-Heute ist ${heute} (${isoDate(now)}), ${zeit} Uhr.
 
 AUFGABE
 ${a.aufgabe}
@@ -1045,7 +1044,13 @@ REGELN
       ? `\n- Bekannte Schreibweisen: ${terms.join('; ')}. Meint die Spracherkennung offensichtlich eine davon, nimm diese Schreibweise.`
       : ''
   }
-- Relative Termine wie „nächsten Freitag“ oder „Ende Jänner“ rechnest du in ein Datum um (TT.MM.JJJJ).
+- Termine gibst du überall genau so wieder, wie sie gesagt wurden, etwa „bis Freitag“, „Dienstag nächster Woche“ oder „11. Jänner“. Rechne nie ein Datum aus, auch nicht in sagen. Das macht die App.
+- Namen von Personen schreibst du ohne Anrede, also „Maier“ statt „Herr Maier“.${
+    s.art === 'recherche'
+      ? ''
+      : `
+- Eine Zusage steht immer bei ${s.art === 'notiz' ? 'aufgaben' : 'naechste_schritte'}, auch wenn sie von jemand anderem kommt oder schon woanders steht. Aus „das Werk schickt mir bis Freitag die Zeichnung“ wird {"aktion": "Zeichnung schicken", "verantwortlich": "Werk", "bis": "bis Freitag"}.`
+  }
 - Was du sagst, wird vorgelesen: Deutsch, höchstens zwei kurze Sätze, keine Aufzählungen, keine Sonderzeichen, keine Abkürzungen.
 - Kommt eine Frage oder eine Korrektur, geh darauf ein und mach dann weiter.
 
@@ -1061,6 +1066,170 @@ Beispiel für eine Rückfrage:
 Aufbau von bericht:
 ${a.aufbau}
 Schreib die Einträge als kurze, vollständige Sätze. Was fehlt, bleibt "" oder [].`;
+}
+
+/* ================= Termine ================= */
+
+// Rechnet gesagte Termine in ein Datum um. Bezugstag ist der Tag, an dem die Notiz begonnen wurde.
+// Was nicht eindeutig ist, bleibt als Wortlaut stehen. Der Wortlaut steht immer neben dem gerechneten Datum.
+const WTAGE = ['montag', 'dienstag', 'mittwoch', 'donnerstag', 'freitag', 'samstag', 'sonntag'];
+const MONATE = ['jänner|januar|jänners', 'februar|feber', 'märz', 'april', 'mai', 'juni', 'juli', 'august', 'september', 'oktober', 'november', 'dezember'];
+const MONAT_RE = MONATE.join('|');
+const monatNr = (w) => MONATE.findIndex((m) => m.split('|').includes(w));
+const ZAHLWORT = { ein: 1, eine: 1, einem: 1, einen: 1, einer: 1, zwei: 2, drei: 3, vier: 4, fünf: 5, sechs: 6, sieben: 7, acht: 8, neun: 9, zehn: 10, elf: 11, zwölf: 12, vierzehn: 14 };
+const zahl = (w) => (/^\d+$/.test(w) ? Number(w) : ZAHLWORT[w] || null);
+// „ersten“ bis „einunddreißigsten“, falls die Spracherkennung den Tag ausschreibt
+const ORDNUNG = (() => {
+  const eins = ['', 'erst', 'zweit', 'dritt', 'viert', 'fünft', 'sechst', 'siebt', 'acht', 'neunt', 'zehnt', 'elft', 'zwölft', 'dreizehnt', 'vierzehnt', 'fünfzehnt', 'sechzehnt', 'siebzehnt', 'achtzehnt', 'neunzehnt', 'zwanzigst'];
+  const vor = ['', 'einund', 'zweiund', 'dreiund', 'vierund', 'fünfund', 'sechsund', 'siebenund', 'achtund', 'neunund'];
+  const m = {};
+  eins.forEach((w, i) => i && (m[w] = i));
+  for (let i = 1; i < 10; i++) m[vor[i] + 'zwanzigst'] = 20 + i;
+  m['dreißigst'] = 30;
+  m['einunddreißigst'] = 31;
+  return m;
+})();
+
+const tagPlus = (d, n) => new Date(d.getFullYear(), d.getMonth(), d.getDate() + n, 12);
+const tagVon = (y, m, d) => {
+  const x = new Date(y, m, d, 12);
+  return x.getMonth() === m && x.getDate() === d ? x : null; // der 31. Februar ist kein Tag
+};
+const wtag = (d) => (d.getDay() + 6) % 7; // Montag = 0
+
+// Ergebnis: null oder { d, alt, rein, warnung }. alt: zweite mögliche Lesart, rein: im Text steht nur ein Datum.
+function findeTermin(text, bezug, vergangen = false) {
+  const t = ' ' + str(text).normalize('NFC').toLowerCase().replace(/[„“”"'‚‘,;()!?]/g, ' ').replace(/([a-zäöüß])\./g, '$1 ').replace(/\s+/g, ' ').trim() + ' ';
+  const heute = tagPlus(bezug, 0);
+  const montag = tagPlus(heute, -wtag(heute));
+  const tage = [...new Set((t.match(/montag|dienstag|mittwoch|donnerstag|freitag|samstag|sonnabend|sonntag/g) || []).map((w) => WTAGE.indexOf(w === 'sonnabend' ? 'samstag' : w)))];
+
+  // 1. Datum mit Tag und Monat. Ohne Jahr gilt das nächste, bei vergangenen Terminen das letzte.
+  let j = null;
+  let m = null;
+  let tg = null;
+  let x;
+  if ((x = /\D(\d{4})-(\d{2})-(\d{2})\D/.exec(t))) [j, m, tg] = [Number(x[1]), Number(x[2]) - 1, Number(x[3])];
+  else if ((x = /\D(\d{1,2})\. ?(\d{1,2})\.(?:(?: ?(\d{4})|(\d{2}))(?!\d|[.:]))?/.exec(t))) [tg, m, j] = [Number(x[1]), Number(x[2]) - 1, x[3] ? Number(x[3]) : x[4] ? 2000 + Number(x[4]) : null];
+  else if ((x = new RegExp('\\D(\\d{1,2})\\.? (' + MONAT_RE + ')(?: (\\d{4}))? ').exec(t))) [tg, m, j] = [Number(x[1]), monatNr(x[2]), x[3] ? Number(x[3]) : null];
+  else if ((x = new RegExp(' ([a-zäöüß]+)e[nr]? (' + MONAT_RE + ')(?: (\\d{4}))? ').exec(t)) && ORDNUNG[x[1]]) [tg, m, j] = [ORDNUNG[x[1]], monatNr(x[2]), x[3] ? Number(x[3]) : null];
+  if (tg !== null) {
+    let d = tagVon(j === null ? heute.getFullYear() : j, m, tg);
+    if (d && j === null && !vergangen && d < heute) d = tagVon(heute.getFullYear() + 1, m, tg);
+    if (d && j === null && vergangen && d > heute) d = tagVon(heute.getFullYear() - 1, m, tg);
+    if (!d) return null;
+    const rest = t.replace(x[0].slice(1), ' ').replace(/ (bis|am|zum|spätestens|den|dem|der|vom) /g, ' ').replace(/ (bis|am|zum|den) /g, ' ').trim();
+    return { d, alt: null, rein: !rest, warnung: tage.length === 1 && tage[0] !== wtag(d) ? 'Wochentag passt nicht zum Datum' : '' };
+  }
+  const fertig = (d, alt = null) => ({ d, alt, rein: false, warnung: '' });
+  if ((x = /^ (?:(?:bis|am|zum|spätestens) )*(\d{1,2})\. (?:dieses monats )?$/.exec(t))) {
+    const tagNr = Number(x[1]); // „bis zum 15.“
+    for (let k = 0; k < 3; k++) {
+      const d = tagVon(heute.getFullYear(), heute.getMonth() + (vergangen ? -k : k), tagNr) || (k ? tagVon(heute.getFullYear() + 1, (heute.getMonth() + k) % 12, tagNr) : null);
+      if (d && (vergangen ? d <= heute : d >= heute)) return fertig(d);
+    }
+    return null;
+  }
+
+  // 2. Abstand: „in zwei Wochen“, „vor drei Tagen“, auch „Freitag in einer Woche“
+  const abstand = (re) => {
+    const a = re.exec(t);
+    const n = a && zahl(a[1]);
+    return n ? { n, einheit: a[2] } : null;
+  };
+  const um = (d, a, vz) => (a.einheit === 'monat' ? new Date(d.getFullYear(), d.getMonth() + vz * a.n, Math.min(d.getDate(), new Date(d.getFullYear(), d.getMonth() + vz * a.n + 1, 0).getDate()), 12) : tagPlus(d, vz * a.n * (a.einheit === 'woche' ? 7 : 1)));
+  const hin = abstand(/ (?:in|innerhalb|innerhalb von|binnen|in den nächsten) (\d{1,2}|[a-zäöüß]+) (tag|woche|monat)(?:en|e|n|s)? /);
+  const her = abstand(/ vor (\d{1,2}|[a-zäöüß]+) (tag|woche|monat)(?:en|e|n|s)? /);
+
+  // 3. Wochentage. Zwei verschiedene („Dienstag oder Mittwoch“) bleiben Wortlaut.
+  if (tage.length > 1) return null;
+  if (tage.length === 1) {
+    const i = tage[0];
+    if (/ übernächste[nr]? woche /.test(t)) return vergangen ? null : fertig(tagPlus(montag, 14 + i));
+    if (/ (nächste|kommende)[nr]? woche /.test(t)) return vergangen ? null : fertig(tagPlus(montag, 7 + i));
+    if (/ diese[nr]? woche /.test(t)) return fertig(tagPlus(montag, i));
+    if (/ (letzte|vorige|vergangene)[nr]? woche /.test(t)) return vergangen ? fertig(tagPlus(montag, i - 7)) : null;
+    if (vergangen) return fertig(tagPlus(heute, -((wtag(heute) - i + 7) % 7 || 7)));
+    const d = tagPlus(heute, (i - wtag(heute) + 7) % 7 || 7);
+    if (hin && hin.einheit === 'woche') return fertig(tagPlus(d, 7 * hin.n));
+    if (/ übernächste[nrms]? /.test(t)) return fertig(tagPlus(d, 7));
+    // „nächsten Freitag“ kann diese oder nächste Woche heißen. Liegt der Tag noch in dieser Woche, bleiben beide stehen.
+    if (/ nächste[nrms]? /.test(t) && i > wtag(heute)) return fertig(d, tagPlus(d, 7));
+    return fertig(d);
+  }
+
+  // 4. Heute, morgen und Abstände ohne Wochentag
+  if (vergangen) {
+    if (/ vorgestern /.test(t)) return fertig(tagPlus(heute, -2));
+    if (/ gestern /.test(t)) return fertig(tagPlus(heute, -1));
+    if (her) return fertig(um(heute, her, -1));
+    return / heute /.test(t) ? fertig(heute) : null;
+  }
+  if (hin) return fertig(um(heute, hin, 1));
+  if (/ heute /.test(t)) return fertig(heute);
+  if (/ übermorgen /.test(t)) return fertig(tagPlus(heute, 2));
+  if (/ morgen /.test(t)) return fertig(tagPlus(heute, 1));
+
+  // 5. Wochen, Monate, Jahr. „Bis nächste Woche“ heißt bis zu deren Freitag.
+  if ((x = / (?:kw|kalenderwoche) ?(\d{1,2}) | (\d{1,2})\. ?(?:kw|kalenderwoche) /.exec(t))) {
+    const kw = Number(x[1] || x[2]);
+    if (kw < 1 || kw > 53) return null;
+    for (let y = heute.getFullYear(); y < heute.getFullYear() + 2; y++) {
+      const vierter = new Date(y, 0, 4, 12); // der 4. Jänner liegt immer in KW 1
+      const d = tagPlus(vierter, -wtag(vierter) + 7 * (kw - 1) + 4);
+      if (d >= heute) return fertig(d);
+    }
+    return null;
+  }
+  if ((x = /(?: (anfang|mitte|ende))? (?:der |dieser |diese |(nächste|kommende|übernächste)[nr]? )woche /.exec(t))) {
+    const w = tagPlus(montag, { nächste: 7, kommende: 7, übernächste: 14 }[x[2]] || 0);
+    const d = tagPlus(w, { anfang: 0, mitte: 2 }[x[1]] !== undefined ? { anfang: 0, mitte: 2 }[x[1]] : 4);
+    return d >= heute ? fertig(d) : null;
+  }
+  if ((x = new RegExp(' (mitte|ende) (' + MONAT_RE + ')(?: (\\d{4}))? ').exec(t))) {
+    const mo = monatNr(x[2]);
+    const bau = (y) => (x[1] === 'mitte' ? new Date(y, mo, 15, 12) : new Date(y, mo + 1, 0, 12));
+    let d = bau(x[3] ? Number(x[3]) : heute.getFullYear());
+    if (!x[3] && d < heute) d = bau(heute.getFullYear() + 1);
+    return fertig(d);
+  }
+  if (/ (monatsende|ende (des|dieses) monats) /.test(t)) return fertig(new Date(heute.getFullYear(), heute.getMonth() + 1, 0, 12));
+  if (/ ende (des )?nächsten monats /.test(t)) return fertig(new Date(heute.getFullYear(), heute.getMonth() + 2, 0, 12));
+  if (/ (jahresende|ende (des|dieses) jahres) /.test(t)) return fertig(new Date(heute.getFullYear(), 11, 31, 12));
+  return null;
+}
+
+const datumText = (d) => ['So', 'Mo', 'Di', 'Mi', 'Do', 'Fr', 'Sa'][d.getDay()] + ', ' + pad(d.getDate()) + '.' + pad(d.getMonth() + 1) + '.' + d.getFullYear();
+
+// Liefert Mistral trotz Anweisung ein fertiges Datum, muss der Tag im Gesagten vorkommen. Sonst hat das Modell gerechnet.
+function tagGesagt(s, d) {
+  const t = ' ' + ((s && s.log) || []).filter((e) => e.who === 'du').map((e) => e.text).join(' ').toLowerCase() + ' ';
+  const n = d.getDate();
+  if (new RegExp('\\D0?' + n + '\\D').test(t)) return true;
+  const w = Object.keys(ORDNUNG).find((k) => ORDNUNG[k] === n);
+  return new RegExp('[^a-zäöüß]' + w + 'e[nr]?[^a-zäöüß]').test(t);
+}
+
+// Text für „Bis wann“: gerechnetes Datum mit Wochentag, dahinter der Wortlaut
+function bisText(v, s) {
+  const t = str(v);
+  const r = t && findeTermin(t, new Date(s.started));
+  if (!r) return t;
+  if (r.rein) return datumText(r.d) + (r.warnung || !tagGesagt(s, r.d) ? ' (Datum prüfen)' : '');
+  const zusatz = r.alt ? ', bitte klären' : r.warnung ? ', ' + r.warnung : '';
+  return datumText(r.d) + (r.alt ? ' oder ' + datumText(r.alt) : '') + ' („' + t.replace(/[„“”"]/g, '') + '“' + zusatz + ')';
+}
+
+// Tag des Termins oder Gesprächs. hinweis steht in der Notiz, wenn der Tag nicht heute oder nicht sicher ist.
+function terminTag(v, s, sonst) {
+  const t = str(v);
+  if (!t) return { iso: isoDate(sonst), hinweis: '' };
+  const r = findeTermin(t, new Date(s.started), true);
+  if (!r) return { iso: isoDate(sonst), hinweis: '„' + t + '“, Datum prüfen' };
+  const iso = isoDate(r.d);
+  if (iso === isoDate(new Date(s.started))) return { iso, hinweis: '' };
+  if (r.rein) return { iso, hinweis: tagGesagt(s, r.d) ? '' : datumText(r.d) + ', Datum prüfen' };
+  return { iso, hinweis: '„' + t + '“' + (r.warnung ? ', ' + r.warnung : '') };
 }
 
 /* ================= Bericht als Markdown (Vorlage aus dem CRM) ================= */
@@ -1095,6 +1264,8 @@ function nameSlug(s) {
     .replace(/-{2,}/g, '-')
     .replace(/^[-.]+|[-.]+$/g, '');
 }
+// Personen ohne Anrede, sonst entsteht im CRM ein Kontakt „Herr-Maier“.
+const personSlug = (s) => nameSlug(str(s).replace(/^(?:(?:herrn?|frau|hr\.|fr\.)\s+)+/i, ''));
 const cell = (s) => str(s).replace(/\|/g, '/');
 
 const yq = (s) => JSON.stringify(str(s)); // gültiger YAML-Text in Anführungszeichen
@@ -1104,7 +1275,7 @@ function buildMarkdown(r, at, s = sess) {
   if (s.art === 'telefonnotiz') return mdTelefon(r, at, s);
   if (s.art === 'notiz') return mdNotiz(r, at, s);
   if (s.art === 'recherche') return mdRecherche(r, at, s);
-  return mdBesuch(r, at);
+  return mdBesuch(r, at, s);
 }
 
 function mdListe(L, titel, items) {
@@ -1113,12 +1284,12 @@ function mdListe(L, titel, items) {
   if (items.length) L.push('');
 }
 
-function mdSchritte(L, v) {
+function mdSchritte(L, v, s) {
   L.push('## Nächste Schritte', '', '| Aktion | Verantwortlich | Bis wann |', '|---|---|---|');
   const steps = arr(v)
     .map((x) => (typeof x === 'string' ? { aktion: x } : x || {}))
     .filter((x) => str(x.aktion));
-  if (steps.length) steps.forEach((x) => L.push('| ' + cell(x.aktion) + ' | ' + cell(x.verantwortlich) + ' | ' + cell(x.bis) + ' |'));
+  if (steps.length) steps.forEach((x) => L.push('| ' + cell(x.aktion) + ' | ' + cell(x.verantwortlich) + ' | ' + cell(bisText(x.bis, s)) + ' |'));
   else L.push('| | | |');
 }
 
@@ -1131,25 +1302,29 @@ function mdTelefon(r, at, s) {
   const c = s.call || {};
   const k = typeof r.kontakt === 'string' ? { name: r.kontakt } : r.kontakt || {};
   const begin = c.beginn ? new Date(c.beginn) : null;
-  const datum = begin ? isoDate(begin) : /^\d{4}-\d{2}-\d{2}$/.test(str(r.datum)) ? str(r.datum) : isoDate(new Date(s.started));
+  const tag = begin ? { iso: isoDate(begin), hinweis: '' } : terminTag(r.datum, s, new Date(s.started));
+  const datum = tag.iso;
+  const thema = str(r.thema);
   const zeit = begin ? hhmm(begin) : /^\d{1,2}:\d{2}$/.test(str(r.uhrzeit)) ? str(r.uhrzeit).padStart(5, '0') : '';
-  const name = nameSlug(k.name || c.name) || 'Kontakt-unbekannt';
+  const name = personSlug(k.name || c.name) || 'Kontakt-unbekannt';
   const firma = nameSlug(r.firma) || 'Firma-unbekannt';
   const richtung = c.richtung || (/^(ein|aus)gehend$/.test(str(r.richtung)) ? str(r.richtung) : '');
   const dauer = Number.isFinite(c.dauer) ? dauerText(c.dauer) : str(r.dauer);
   const projekte = strs(r.projekte).map(nameSlug).filter(Boolean);
   const L = ['---', 'type: telefonnotiz', 'datum: ' + datum, 'uhrzeit: ' + yq(zeit), 'firma: ' + firma, 'kontakt: ' + yq(name)];
-  L.push('projekte: [' + projekte.map(yq).join(', ') + ']', 'richtung: ' + yq(richtung), 'nummer: ' + yq(c.nr), 'dauer: ' + yq(dauer));
+  L.push('projekte: [' + projekte.map(yq).join(', ') + ']', 'richtung: ' + yq(richtung), 'thema: ' + yq(thema), 'nummer: ' + yq(c.nr), 'dauer: ' + yq(dauer));
   L.push(...mdFuss('telefonnotiz', at));
   L.push('# Telefonnotiz — ' + datum + ' — ' + name, '');
   L.push('**Kontakt:** [[' + name + ']]' + (str(k.funktion) ? ' (' + str(k.funktion) + ')' : ''));
   L.push('**Firma:** [[' + firma + ']]');
+  if (thema) L.push('**Thema:** ' + thema);
+  if (tag.hinweis) L.push('**Tag laut Diktat:** ' + tag.hinweis);
   if (projekte.length) L.push('**Projekte:** ' + projekte.map((p) => '[[' + p + ']]').join(', '));
   L.push('', '| Richtung | Nummer | Beginn | Dauer |', '|---|---|---|---|');
   L.push('| ' + [richtung, c.nr, zeit, dauer].map(cell).join(' | ') + ' |', '');
   mdListe(L, 'Gesprächsinhalt', strs(r.inhalt));
   mdListe(L, 'Ergebnisse', strs(r.ergebnisse));
-  mdSchritte(L, r.naechste_schritte);
+  mdSchritte(L, r.naechste_schritte, s);
   L.push('');
   mdListe(L, 'Offene Fragen', strs(r.offene_fragen));
   return L.join('\n').trimEnd() + '\n';
@@ -1159,7 +1334,7 @@ function mdNotiz(r, at, s) {
   const t = new Date(s.started);
   const titel = str(r.titel) || 'Notiz';
   const firma = nameSlug(r.firma);
-  const personen = strs(r.personen).map(nameSlug).filter(Boolean);
+  const personen = strs(r.personen).map(personSlug).filter(Boolean);
   const L = ['---', 'type: notiz', 'titel: ' + yq(titel), 'datum: ' + isoDate(t), 'uhrzeit: ' + yq(hhmm(t))];
   if (firma) L.push('firma: ' + firma);
   L.push(...mdFuss('notiz', at));
@@ -1173,7 +1348,10 @@ function mdNotiz(r, at, s) {
     .filter((x) => str(x.aktion));
   if (todo.length) {
     L.push('', '## Aufgaben', '');
-    todo.forEach((x) => L.push('- [ ] ' + str(x.aktion) + (str(x.bis) ? ' (bis ' + str(x.bis) + ')' : '')));
+    todo.forEach((x) => {
+      const zusatz = [str(x.verantwortlich), str(x.bis) ? ('bis ' + bisText(x.bis, s)).replace(/^bis bis /, 'bis ') : ''].filter(Boolean).join(', ');
+      L.push('- [ ] ' + str(x.aktion) + (zusatz ? ' – ' + zusatz : ''));
+    });
   }
   return L.join('\n').trimEnd() + '\n';
 }
@@ -1205,25 +1383,27 @@ function mdRecherche(r, at, s) {
   return L.join('\n') + '\n';
 }
 
-function mdBesuch(r, at) {
+function mdBesuch(r, at, s) {
   const now = at ? new Date(at) : new Date();
-  const datum = /^\d{4}-\d{2}-\d{2}$/.test(str(r.datum)) ? str(r.datum) : isoDate(now);
+  const tag = terminTag(r.datum, s, now);
+  const datum = tag.iso;
   const firma = nameSlug(r.firma) || 'Firma-unbekannt';
   const kontakte = arr(r.kontakte)
     .map((k) => (typeof k === 'string' ? { name: k } : k || {}))
-    .filter((k) => nameSlug(k.name));
+    .filter((k) => personSlug(k.name));
   const L = [];
   L.push('---', 'type: besuchsbericht', 'datum: ' + datum, 'firma: ' + firma, 'kontakte:');
-  if (kontakte.length) kontakte.forEach((k) => L.push('  - "' + nameSlug(k.name) + '"'));
+  if (kontakte.length) kontakte.forEach((k) => L.push('  - "' + personSlug(k.name) + '"'));
   else L.push('  - ""');
   L.push('tags: [besuchsbericht]', 'erstellt: ' + stamp(now), 'rag-ingestion: pseudonymisiert', 'status: draft', 'quelle: sprachdialog', '---', '');
   L.push('# Besuchsbericht — ' + datum + ' — ' + firma, '');
   L.push('**Firma:** [[' + firma + ']]');
-  L.push('**Gesprächspartner:** ' + kontakte.map((k) => '[[' + nameSlug(k.name) + ']]' + (str(k.funktion) ? ' (' + str(k.funktion) + ')' : '')).join(', '));
+  L.push('**Gesprächspartner:** ' + kontakte.map((k) => '[[' + personSlug(k.name) + ']]' + (str(k.funktion) ? ' (' + str(k.funktion) + ')' : '')).join(', '));
+  if (tag.hinweis) L.push('**Tag laut Diktat:** ' + tag.hinweis);
   L.push('**Ort:** ' + str(r.ort));
   L.push('**Dauer:**' + (str(r.dauer) ? ' ' + str(r.dauer) : ''), '', '---', '');
   const list = (items, numbered) => {
-    items.forEach((s, i) => L.push((numbered ? i + 1 + '. ' : '- ') + s));
+    items.forEach((x, i) => L.push((numbered ? i + 1 + '. ' : '- ') + x));
     if (items.length) L.push('');
   };
   L.push('## Besprechungspunkte', '');
@@ -1232,12 +1412,7 @@ function mdBesuch(r, at) {
   list(strs(r.ergebnisse));
   L.push('## Technische Details / Anforderungen', '');
   list(strs(r.technische_details));
-  L.push('## Nächste Schritte', '', '| Aktion | Verantwortlich | Bis wann |', '|---|---|---|');
-  const steps = arr(r.naechste_schritte)
-    .map((s) => (typeof s === 'string' ? { aktion: s } : s || {}))
-    .filter((s) => str(s.aktion));
-  if (steps.length) steps.forEach((s) => L.push('| ' + cell(s.aktion) + ' | ' + cell(s.verantwortlich) + ' | ' + cell(s.bis) + ' |'));
-  else L.push('| | | |');
+  mdSchritte(L, r.naechste_schritte, s);
   L.push('', '## Offene Fragen', '');
   list(strs(r.offene_fragen));
   L.push('## Interne Einschätzung', '<!-- Nicht für Dritte — wird pseudonymisiert ins RAG übernommen -->');
@@ -1547,6 +1722,7 @@ async function confirmNew() {
     const extra = n ? '\n' + (n === 1 ? 'Eine Aufnahme ist' : n + ' Aufnahmen sind') + ' nicht ausgewertet und ' + (n === 1 ? 'wird' : 'werden') + ' mitgelöscht.' : '';
     let frage = '';
     if (sess.report && !sess.exported) frage = cap(artOf().nom) + ' wurde noch nicht abgelegt. Trotzdem verwerfen?';
+    else if (sess.report && sess.exported.startsWith('im Vault')) frage = cap(artOf().nom) + ' liegt ' + sess.exported + '. Hier löschen?';
     else if (sess.report) frage = 'Ist ' + artOf().nom + ' wirklich angekommen (' + sess.exported + ')? Hier wird ' + artOf().pron + ' jetzt gelöscht.';
     else if (sess.log.length || n || sess.call || sess.fix) frage = cap(artOf().akk) + ' verwerfen?';
     if (frage && !confirm(frage + extra)) return false;
@@ -1681,7 +1857,7 @@ function onReportNow() {
 /* ---------- Bericht ablegen ---------- */
 
 // Ob Obsidian die Notiz angelegt hat, erfährt die App nicht. Sie merkt sich nur den Weg
-// und fragt vor dem Löschen in jedem Fall nach.
+// und fragt vor dem Löschen in jedem Fall nach. Nur „Im Vault speichern“ ist nachgelesen.
 function markExported(way) {
   if (sess) {
     sess.exported = way;
@@ -1699,7 +1875,122 @@ function saveFile(blob, name) {
   setTimeout(() => URL.revokeObjectURL(a.href), 10000);
 }
 
-// Obsidian legt die Notiz mit „new“ im angegebenen Vault und Ordner an.
+/* ---------- Direkt in den Ordner des Vaults schreiben ---------- */
+
+// Der Weg über obsidian://new legt nichts an, wenn Obsidian geschlossen ist, und meldet das nicht (Probe vom 27.12.2026).
+// Deshalb schreibt die App die Datei selbst, liest sie zurück und meldet erst dann „gespeichert“.
+let vaultDir = null; // FileSystemDirectoryHandle, liegt in IndexedDB unter „vaultDir“
+const kannOrdner = () => typeof window.showDirectoryPicker === 'function';
+const ordnerTeile = (f) => String(f || '').split('/').map((x) => x.trim()).filter((x) => x && x !== '.' && x !== '..');
+
+async function gibtOrdner(dir, name) {
+  try {
+    await dir.getDirectoryHandle(name);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function onPickVault() {
+  let dir;
+  try {
+    dir = await window.showDirectoryPicker({ id: 'vault', mode: 'readwrite' });
+  } catch (e) {
+    if (e.name !== 'AbortError') settingsMsg('Der Ordner ließ sich nicht öffnen: ' + (e.message || e.name), 'err');
+    return;
+  }
+  // Der oberste Ordner des Vaults enthält .obsidian oder einen der Zielordner.
+  const proben = ['.obsidian', ...['setFolder', 'setFolderTel', 'setFolderNotiz', 'setFolderRecherche'].map((id) => ordnerTeile($(id).value)[0]).filter(Boolean)];
+  let passt = false;
+  for (const p of new Set(proben)) passt = passt || (await gibtOrdner(dir, p));
+  if (!passt) {
+    settingsMsg('„' + dir.name + '“ sieht nicht nach dem Vault aus: Weder .obsidian noch einer der Zielordner ist darin. Bitte den obersten Ordner des Vaults wählen.', 'err');
+    return;
+  }
+  vaultDir = dir;
+  await kvSet('vaultDir', dir).catch((e) => console.warn('Ordner nicht gemerkt', e));
+  renderVault();
+  renderReport();
+  settingsMsg('Ordner „' + dir.name + '“ ist gewählt.', 'ok');
+}
+
+async function onForgetVault() {
+  vaultDir = null;
+  await kvDel('vaultDir').catch(() => {});
+  renderVault();
+  renderReport();
+}
+
+function renderVault() {
+  $('vaultState').textContent = !kannOrdner()
+    ? 'Dieser Browser kann nicht direkt in einen Ordner schreiben. Es bleiben Obsidian, Teilen, Kopieren und „Als Datei“.'
+    : vaultDir
+      ? 'Gewählt: „' + vaultDir.name + '“. Notizen landen direkt dort, Obsidian muss dafür nicht offen sein.'
+      : 'Noch kein Ordner gewählt. Bitte den obersten Ordner des Vaults nehmen.';
+  $('btnPickVault').hidden = !kannOrdner();
+  $('btnForgetVault').hidden = !vaultDir;
+}
+
+// Schreibt die Notiz und gibt den Pfad zurück. Eine vorhandene Datei wird nie überschrieben.
+async function writeNote(root, folder, name, md) {
+  let dir = root;
+  const teile = ordnerTeile(folder);
+  for (const t of teile) dir = await dir.getDirectoryHandle(t, { create: true });
+  const stamm = name.replace(/\.md$/, '');
+  for (let n = 1; n < 100; n++) {
+    const datei = stamm + (n > 1 ? '-' + n : '') + '.md';
+    const pfad = [...teile, datei].join('/');
+    let da = null;
+    try {
+      da = await dir.getFileHandle(datei);
+    } catch (e) {
+      if (e.name !== 'NotFoundError') throw e;
+    }
+    if (da) {
+      if ((await (await da.getFile()).text()) === md) return pfad; // schon gespeichert, etwa nach doppeltem Antippen
+      continue;
+    }
+    const neu = await dir.getFileHandle(datei, { create: true });
+    try {
+      const w = await neu.createWritable();
+      await w.write(md);
+      await w.close();
+      const zurueck = await (await (await dir.getFileHandle(datei)).getFile()).text();
+      if (zurueck !== md) throw new Error('Die Datei ist unvollständig (' + zurueck.length + ' statt ' + md.length + ' Zeichen).');
+    } catch (e) {
+      await dir.removeEntry(datei).catch(() => {}); // nur die eben selbst angelegte, halbe Datei
+      throw e;
+    }
+    return pfad;
+  }
+  throw new Error('Es gibt schon zu viele Dateien mit diesem Namen.');
+}
+
+let schreibt = false;
+async function exportVault() {
+  if (!vaultDir || !sess || schreibt) return;
+  const s = sess;
+  const md = currentMd();
+  schreibt = true;
+  try {
+    const recht = { mode: 'readwrite' };
+    let r = vaultDir.queryPermission ? await vaultDir.queryPermission(recht) : 'granted';
+    if (r !== 'granted') r = await vaultDir.requestPermission(recht);
+    if (r !== 'granted') throw new Error('Der Zugriff auf den Ordner ist nicht erlaubt.');
+    const pfad = await writeNote(vaultDir, S[artOf(s).folder], fileNameFromMd(md), md);
+    if (sess !== s) return;
+    markExported('im Vault unter ' + pfad);
+    showBanner('Gespeichert und nachgelesen: ' + pfad, 'info');
+  } catch (e) {
+    console.warn('Speichern im Vault:', e);
+    showBanner('Nicht im Vault gespeichert: ' + (e.message || e.name) + '\n' + cap(artOf(s).nom) + ' ist noch hier. Bitte einen der anderen Wege nehmen oder den Ordner in den Einstellungen neu wählen.');
+  } finally {
+    schreibt = false;
+  }
+}
+
+// Obsidian legt die Notiz mit „new“ im angegebenen Vault und Ordner an, aber nur, wenn es schon offen ist.
 function obsidianUri(md) {
   const folder = String(S[artOf().folder] || '').replace(/^\/+|\/+$/g, '');
   const path = (folder ? folder + '/' : '') + fileNameFromMd(md).replace(/\.md$/, '');
@@ -1845,6 +2136,8 @@ function renderReport() {
   $('hintRecherche').hidden = sess.art !== 'recherche';
   $('fileName').textContent = fileNameFromMd(md);
   $('btnObsidian').hidden = !S.vaultName.trim();
+  $('btnVault').hidden = !vaultDir;
+  $('hintObsidian').hidden = !S.vaultName.trim() || !!vaultDir;
 }
 
 function renderAside() {
@@ -1942,6 +2235,7 @@ function settingsMsg(text, kind = '') {
 
 function showSettings() {
   fillSettings();
+  renderVault();
   settingsMsg(S.apiKey ? '' : 'Bitte zuerst den Mistral-API-Schlüssel eintragen.', S.apiKey ? '' : 'warn');
   $('viewMain').hidden = true;
   $('viewSettings').hidden = false;
@@ -2057,6 +2351,9 @@ function bindUI() {
   });
   $('btnMic').addEventListener('click', onMicTest);
   $('btnWipe').addEventListener('click', onWipe);
+  $('btnVault').addEventListener('click', exportVault);
+  $('btnPickVault').addEventListener('click', onPickVault);
+  $('btnForgetVault').addEventListener('click', onForgetVault);
   $('btnObsidian').addEventListener('click', exportObsidian);
   $('btnShare').addEventListener('click', exportShare);
   $('btnCopy').addEventListener('click', exportCopy);
@@ -2116,6 +2413,7 @@ async function init() {
   }
   if (sess && sess.art === 'recherche' && !sess.fix && !sess.fixErr) sess.fixErr = 'Der Standort wurde nicht rechtzeitig bestimmt.';
   vorgemerkt = (await kvGet('vorgemerkt').catch(() => null)) || [];
+  vaultDir = (await kvGet('vaultDir').catch(() => null)) || null;
   await cleanupAudio();
   renderAll();
   if (sess && sess.phase === 'fertig') setState('done');

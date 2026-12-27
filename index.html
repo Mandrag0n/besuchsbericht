@@ -117,11 +117,13 @@
     <h2><span id="reportName">Bericht</span> <small id="fileName"></small></h2>
     <textarea id="reportMd" spellcheck="false" aria-label="Notiz als Markdown"></textarea>
     <div class="row left">
+      <button id="btnVault" class="primary" type="button" hidden>Im Vault speichern</button>
       <button id="btnObsidian" type="button">In Obsidian anlegen</button>
       <button id="btnShare" type="button">Teilen</button>
       <button id="btnCopy" type="button">Kopieren</button>
       <button id="btnDownload" type="button">Als Datei</button>
     </div>
+    <p id="hintObsidian" class="hint">Vor „In Obsidian anlegen“ Obsidian öffnen und laden lassen, sonst wird nichts angelegt.</p>
     <p id="hintRecherche" class="hint" hidden>Zum Bearbeiten den Text über „Teilen“ oder „Kopieren“ an Claude geben.</p>
     <p class="hint">Die Notiz ist ein Entwurf (<code>status: draft</code>) und kommt so nicht ins RAG. Nach dem Prüfen in Obsidian auf <code>aktiv</code> setzen.</p>
   </section>
@@ -146,6 +148,12 @@
   <textarea id="setTerms" rows="6" spellcheck="false" placeholder="Eine Zeile pro Firma, Person, Produkt oder Fachbegriff"></textarea>
   <p class="hint">Hilft bei Namen und Fachbegriffen. Genutzt werden die ersten 100 Zeilen.</p>
 
+  <label for="btnPickVault">Ordner des Obsidian-Vaults auf diesem Gerät</label>
+  <p id="vaultState" class="hint"></p>
+  <div class="row left">
+    <button id="btnPickVault" type="button">Vault-Ordner wählen</button>
+    <button id="btnForgetVault" type="button" hidden>Ordner vergessen</button>
+  </div>
   <label for="setVault">Name des Obsidian-Vaults</label>
   <input id="setVault" autocomplete="off" spellcheck="false">
   <label for="setFolder">Ordner für Besuchsberichte</label>
