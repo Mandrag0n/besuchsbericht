@@ -3,7 +3,7 @@
  * Aufrufe an die API gehen nie über den Cache. */
 'use strict';
 
-const CACHE = 'besuchsbericht-v2.3.1';
+const CACHE = 'besuchsbericht-v3.0.0';
 const SHELL = ['./', 'index.html', 'app.js', 'manifest.webmanifest', 'icon.svg', 'icon-192.png', 'icon-512.png'];
 const SHELL_NAMES = new Set(SHELL.filter((p) => p !== './'));
 
@@ -11,7 +11,7 @@ self.addEventListener('install', (event) => {
   event.waitUntil(
     caches
       .open(CACHE)
-      .then((cache) => cache.addAll(SHELL))
+      .then((cache) => cache.addAll(SHELL.map((p) => new Request(p, { cache: 'reload' }))))
       .then(() => self.skipWaiting())
   );
 });
@@ -34,8 +34,8 @@ function isShell(request) {
   return SHELL_NAMES.has(url.pathname.slice(scope.pathname.length));
 }
 
-// Sofort aus dem Cache antworten und im Hintergrund nachladen.
-// Eine neue Fassung ist damit ab dem nächsten Start aktiv.
+// Immer aus dem Cache antworten. Geladen wird nur bei der Installation einer neuen Fassung, dann alle Dateien auf einmal.
+// So passen index.html und app.js immer zusammen.
 self.addEventListener('fetch', (event) => {
   const request = event.request;
   if (request.method !== 'GET' || !isShell(request)) return;
@@ -44,17 +44,7 @@ self.addEventListener('fetch', (event) => {
       const cache = await caches.open(CACHE);
       const key = request.mode === 'navigate' ? 'index.html' : request;
       const cached = await cache.match(key, { ignoreSearch: true });
-      const network = fetch(request)
-        .then((res) => {
-          if (res.ok && res.type === 'basic') cache.put(key, res.clone());
-          return res;
-        })
-        .catch(() => null);
-      if (cached) {
-        event.waitUntil(network);
-        return cached;
-      }
-      return (await network) || new Response('Offline', { status: 503, statusText: 'Offline' });
+      return cached || fetch(request).catch(() => new Response('Offline', { status: 503, statusText: 'Offline' }));
     })()
   );
 });
