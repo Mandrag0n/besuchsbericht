@@ -13,7 +13,7 @@
  */
 'use strict';
 
-const APP_VERSION = '2.3.0';
+const APP_VERSION = '2.3.1';
 const $ = (id) => document.getElementById(id);
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -152,7 +152,6 @@ function newSession(art = 'besuchsbericht', extra = {}) {
     exported: '', // zuletzt gewählter Weg der Ablage; ob sie geklappt hat, weiß die App nicht
     waitingNet: false,
     offlineNoted: false,
-    nudged: false,
   };
 }
 
@@ -893,6 +892,24 @@ async function chat(messages) {
   }
 }
 
+// Manchmal steht die Notiz nicht im Feld bericht, sondern unter einem anderen Namen, als Text oder direkt neben sagen und status.
+const KERNFELDER = ['besprechungspunkte', 'inhalt', 'beobachtung'];
+function berichtAus(obj) {
+  const ist = (x) => !!x && typeof x === 'object' && !Array.isArray(x);
+  let b = obj.bericht;
+  if (typeof b === 'string') {
+    try {
+      b = JSON.parse(b);
+    } catch {
+      b = null;
+    }
+  }
+  if (ist(b)) return Object.keys(b).length ? b : null;
+  const { sagen, status, bericht, ...rest } = obj;
+  if (KERNFELDER.some((k) => k in rest)) return rest;
+  return Object.values(rest).find((v) => ist(v) && KERNFELDER.some((k) => k in v)) || null;
+}
+
 function parseReply(text) {
   const t = String(text || '')
     .trim()
@@ -913,10 +930,12 @@ function parseReply(text) {
     }
   }
   if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return { sagen: t, status: 'frage', bericht: null };
-  const bericht = obj.bericht && typeof obj.bericht === 'object' && !Array.isArray(obj.bericht) ? obj.bericht : null;
+  const bericht = berichtAus(obj);
   let status = ['frage', 'bericht', 'abgeschlossen'].includes(obj.status) ? obj.status : bericht ? 'bericht' : 'frage';
-  if (status === 'bericht' && !bericht) status = 'frage';
-  return { sagen: String(obj.sagen || '').trim(), status, bericht };
+  // Angekündigt, aber nicht mitgeschickt: advance() fordert die Notiz dann noch einmal an.
+  const fehlt = status === 'bericht' && !bericht;
+  if (fehlt) status = 'frage';
+  return { sagen: String(obj.sagen || '').trim(), status, bericht, fehlt };
 }
 
 /* ================= Anweisung an Mistral ================= */
@@ -1057,7 +1076,7 @@ REGELN
 ANTWORTFORMAT
 Antworte immer nur mit einem JSON-Objekt mit den Feldern sagen, status und bericht. In bericht steht ${w.nom}.
 - status "frage": Du fragst nach oder bestätigst kurz. bericht ist null.
-- status "bericht": Du lieferst ${w.akk}, fertig oder geändert. In sagen ${a.kurz}.
+- status "bericht": Du lieferst ${w.akk}, fertig oder geändert, immer vollständig im Feld bericht. Ohne ausgefülltes Feld bericht sagst du nie, dass etwas fertig ist. In sagen ${a.kurz}.
 - status "abgeschlossen": Es passt so. sagen ist eine kurze Verabschiedung, bericht ist null.
 
 Beispiel für eine Rückfrage:
@@ -1639,18 +1658,25 @@ async function advance(f, opts = {}) {
     return listen ? listenTurn(f) : pause('Antippen zum Sprechen oder unten tippen.');
   }
   renderReport();
+  // Ohne Notiz darf das Gespräch nie als fertig gelten, sonst fehlen am Ende die Knöpfe zum Ablegen (Probe vom 28.12.2026).
+  if (reply.fehlt || (reply.status === 'abgeschlossen' && !sess.report)) {
+    if ((sess.nudges || 0) < 2) {
+      sess.nudges = (sess.nudges || 0) + 1;
+      sess.pendingText = 'Das Feld bericht war leer. Antworte noch einmal mit status "bericht" und gib in bericht ' + artOf().akk + ' mit allen Angaben vollständig aus.';
+      await persist();
+      return advance(f, opts);
+    }
+    sess.nudges = 0;
+    await persist();
+    return ohneNotiz(f);
+  }
+  sess.nudges = 0;
   if (aside) {
     beep('error');
     await say('Eine Aufnahme konnte ich nicht auswerten. Sie fehlt ' + artOf().dat + ', ich habe sie aufgehoben.');
     if (f !== flow) return;
   }
   if (reply.status === 'abgeschlossen') {
-    if (!sess.report && !sess.nudged) {
-      sess.nudged = true;
-      sess.pendingText = 'Bitte erstelle jetzt ' + artOf().akk + '.';
-      await persist();
-      return advance(f, opts);
-    }
     await say(reply.sagen || 'Gut, dann ist ' + artOf().nom + ' fertig.');
     return finishDialog(f, false);
   }
@@ -1704,7 +1730,22 @@ function micFailed(e) {
   speak('Ich komme nicht ans Mikrofon.');
 }
 
+// Mistral hat die Notiz auch auf Nachfrage nicht geschickt. Das Gesagte bleibt, „… jetzt erstellen“ steht zum Antippen da.
+async function ohneNotiz(f) {
+  const alt = !!sess.report;
+  showBanner(
+    alt
+      ? 'Die Änderung ist nicht angekommen, unten steht noch die vorige Fassung. Bitte noch einmal sagen oder den Text unten selbst ändern.'
+      : cap(artOf().nom) + ' ist noch nicht erstellt, Mistral hat keinen Text geschickt. Alles Gesagte ist gespeichert. Bitte „' + artOf().name + ' jetzt erstellen“ antippen.'
+  );
+  beep('error');
+  await say(alt ? 'Die Änderung ist nicht angekommen.' : 'Das hat noch nicht geklappt. Alles Gesagte ist gespeichert.', false);
+  if (f !== flow) return;
+  pause('Antippen zum Sprechen oder unten tippen.', false);
+}
+
 async function finishDialog(f, timedOut) {
+  if (!sess.report) return ohneNotiz(f);
   sess.phase = 'fertig';
   await persist();
   if (timedOut) await say('Ich höre jetzt auf. ' + cap(artOf().nom) + ' bleibt in der App, bis du ' + artOf().pronAkk + ' ablegst.');
@@ -2416,6 +2457,7 @@ async function init() {
   vaultDir = (await kvGet('vaultDir').catch(() => null)) || null;
   await cleanupAudio();
   renderAll();
+  if (sess && sess.phase === 'fertig' && !sess.report) sess.phase = 'antwort'; // hängen geblieben mit 2.3.0 oder früher
   if (sess && sess.phase === 'fertig') setState('done');
   else if (sess) setState('paused', 'Noch offen vom ' + when(sess.started) + '. Antippen zum Weitermachen.');
   else setState('idle');
